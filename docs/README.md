@@ -17,6 +17,17 @@ ctest --test-dir build-x64 -V
 cpack --config build-x64/CPackConfig.cmake -B dist
 ```
 
+## 在 GitHub 发布
+
+向 `main` 推送提交或提交拉取请求时，GitHub Actions 会在 Windows x64 上运行同一个构建脚本，执行 CTest 并打包。发布前先更新 `CMakeLists.txt` 和 `src/app.rc` 的版本，提交并推送。为该提交创建匹配的版本标签，例如下列命令中的 `v1.2.0`。
+
+```powershell
+git tag -a v1.2.0 -m "MusePiano 1.2.0"
+git push origin v1.2.0
+```
+
+标签触发后，工作流核对标签、CMake 项目版本和 EXE 产品版本。测试通过后，发布任务从本次构建取回 ZIP，复核 SHA-256，并把便携包与 `SHA256SUMS.txt` 上传到 GitHub Releases。发布使用 GitHub 为工作流提供的令牌。
+
 ## 输入和窗口
 
 `src/app.cpp` 注册 Raw Input 键盘设备，窗口通过 `WM_INPUT` 获取扫描码，区分左右修饰键及扩展键。系统以键盘设备为单位投递消息，应用在接收处按当前键位表筛选，仅配置的轨道进入渲染状态。编辑键和录键操作是两个独立入口。隐藏、换方案或输入设备变化会清理瞬态数据。
