@@ -18,6 +18,9 @@ struct RenderProbe {
     }
     static BYTE alpha(Renderer &r, int x, int y) { return r.pixels[(size_t(y) * r.width + x) * 4 + 3]; }
     static BYTE red(Renderer &r, int x, int y) { return r.pixels[(size_t(y) * r.width + x) * 4 + 2]; }
+    static std::vector<BYTE> frame(const Renderer& r) {
+        return {r.pixels, r.pixels + size_t(r.width) * r.height * 4};
+    }
     static void snapshot(Renderer &r, const wchar_t *name) {
         wchar_t path[MAX_PATH]{};
         if (!GetEnvironmentVariableW(L"MUSEPIANO_CAPTURE_DIR", path, MAX_PATH))
@@ -65,6 +68,27 @@ static unsigned long long ticks(HANDLE proc) {
     };
     return value(k) + value(u);
 }
+static void periodChecks(HWND h, Audio& audio) {
+    constexpr std::pair<Field, Field> effects[] = {
+        {KeySheen, KeySheenPeriod}, {KeyBreath, KeyBreathPeriod},
+        {NoteSheen, NoteSheenPeriod}, {NoteBreath, NoteBreathPeriod}};
+    Renderer renderer;
+    auto p = preset(Preset::Simple);
+    renderer.input(p, p.keys.front().scan, true, 0);
+    for (auto [effect, period] : effects) {
+        p.values[effect] = 1;
+        renderer.draw(h, p, audio, false, .75);
+        auto reference = RenderProbe::frame(renderer);
+        for (auto [otherEffect, candidate] : effects) {
+            p.values[candidate] = 1.25;
+            renderer.draw(h, p, audio, false, .75);
+            require((reference != RenderProbe::frame(renderer)) == (period == candidate),
+                    "each surface animation uses only its own period");
+            p.values[candidate] = specs[candidate].initial;
+        }
+        p.values[effect] = 0;
+    }
+}
 static void waveChecks(HWND h, Audio &audio) {
     Renderer r;
     auto p = preset(Preset::Simple);
@@ -73,7 +97,7 @@ static void waveChecks(HWND h, Audio &audio) {
     v[NoteRadius] = v[NoteLine] = 0;
     v[NoteSheen] = 1;
     v[SheenPower] = 100;
-    v[Period] = 1;
+    v[NoteSheenPeriod] = 1;
     r.input(p, 0x20, true, 0);
     auto crests = [&](int x, int y, int dx, int dy, int n) {
         int peaks = 0;
@@ -136,6 +160,7 @@ static void renderChecks() {
                              260, nullptr, nullptr, wc.hInstance, nullptr);
     require(h != nullptr, "render window");
     Audio audio;
+    periodChecks(h, audio);
     waveChecks(h, audio);
     Renderer renderer;
     auto p = preset(Preset::Simple);
@@ -259,8 +284,32 @@ static void interactionChecks(const std::filesystem::path &file) {
         input.header.dwType = RIM_TYPEKEYBOARD;
         input.data.keyboard.MakeCode = WORD(scan & 255);
         input.data.keyboard.Flags = WORD((scan & 256 ? RI_KEY_E0 : 0) | (down ? 0 : RI_KEY_BREAK));
-        keyboardPacket(input, offsetof(RAWINPUT, data) + sizeof(RAWKEYBOARD));
+        keyboardPacket(input, offsetof(RAWINPUT, data) + sizeof(RAWKEYBOARD), app.settings);
     };
+    wc.lpszClassName = L"MusePiano.Settings";
+    wc.lpfnWndProc = settingsProc;
+    require(RegisterClassW(&wc) != 0, "settings class");
+    app.openSettings();
+    HWND list = GetDlgItem(app.settings, Pages);
+    SetFocus(list);
+    require(list && GetFocus() == list, "settings list has focus");
+    packet(0x20, true);
+    require(RenderProbe::held(app.renderer, 0x20), "configured key responds with settings list focused");
+    SetFocus(GetDlgItem(app.settings, Name));
+    packet(0x20, false);
+    require(!RenderProbe::held(app.renderer, 0x20), "key releases after focus moves to text");
+    packet(0x20, true);
+    require(!RenderProbe::held(app.renderer, 0x20), "typing a name stays quiet");
+    packet(0x20, false);
+    SetFocus(list);
+    app.recording = 1;
+    packet(0x20, true);
+    packet(0x20, true);
+    require(app.recording == 0 && !RenderProbe::held(app.renderer, 0x20), "binding consumes held key");
+    packet(0x20, false);
+    packet(0x20, true);
+    require(RenderProbe::held(app.renderer, 0x20), "fresh press after recording previews normally");
+    app.closeSettings();
     packet(0x33, true);
     packet(0x20, true);
     packet(0x20, true);

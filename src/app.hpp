@@ -16,6 +16,7 @@ struct App {
     bool visible = true, editing = false, placing = false, moved = false, pendingDelete = false, copy = false,
          frame = false, running = true;
     int recording = 0;
+    unsigned recordingKeyHeld = 0;
     Renderer renderer;
     Audio audio;
     NOTIFYICONDATAW tray{};
@@ -41,7 +42,7 @@ struct App {
 };
 extern App app;
 int run(HINSTANCE instance);
-void keyboardPacket(const RAWINPUT &packet, UINT bytes);
+void keyboardPacket(const RAWINPUT &packet, UINT bytes, HWND foreground);
 LRESULT CALLBACK overlayProc(HWND, UINT, WPARAM, LPARAM);
 LRESULT CALLBACK settingsProc(HWND, UINT, WPARAM, LPARAM);
 LRESULT CALLBACK barProc(HWND, UINT, WPARAM, LPARAM);

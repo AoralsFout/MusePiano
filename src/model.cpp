@@ -41,7 +41,7 @@ const std::array<Spec, FieldCount> specs = {{N("横坐标", Layout, 100, -100000
                                              B("音符呼吸", Surface),
                                              N("流光强度（%）", Surface, 22, 0, 100),
                                              N("呼吸强度（%）", Surface, 16, 0, 100),
-                                             N("周期（秒）", Surface, 3.2, 0.2, 20),
+                                             N("键帽流光周期（秒）", Surface, 3.2, 0.2, 20),
                                              B("粒子火焰", Junction),
                                              C("火焰颜色", Junction, 0xFFBC79DB),
                                              N("火焰寿命（秒）", Junction, .55, .1, 3),
@@ -70,7 +70,10 @@ const std::array<Spec, FieldCount> specs = {{N("横坐标", Layout, 100, -100000
                                              N("外发光半径", Notes, 9, 1, 32),
                                              C("外发光颜色", Notes, 0x87C9FF99),
                                              B("音符头部亮光", Notes),
-                                             C("头部亮光颜色", Notes, 0xF5FCFFEF)}};
+                                             C("头部亮光颜色", Notes, 0xF5FCFFEF),
+                                             N("键帽呼吸周期（秒）", Surface, 3.2, 0.2, 20),
+                                             N("音符流光周期（秒）", Surface, 3.2, 0.2, 20),
+                                             N("音符呼吸周期（秒）", Surface, 3.2, 0.2, 20)}};
 #undef B
 #undef C
 #undef N
@@ -147,7 +150,8 @@ Profile preset(Preset style) {
         p.name = L"彩虹";
         p.values[NoteSheen] = p.values[NoteHalo] = p.values[HeadLight] = 1;
         p.values[SheenPower] = 42;
-        p.values[Period] = 1.8;
+        for (Field period : {KeySheenPeriod, KeyBreathPeriod, NoteSheenPeriod, NoteBreathPeriod})
+            p.values[period] = 1.8;
         constexpr unsigned body[] = {0xFA667B, 0xFFBC51, 0x49CEAA, 0x957BF3};
         constexpr unsigned light[] = {0xFFAF81, 0xFAFCA1, 0x9FECFF, 0xE5B6FF};
         for (size_t i = 0; i < p.keys.size(); ++i) {
@@ -208,7 +212,7 @@ bool writeStore(const Store &s, const std::filesystem::path &path, Str &error) {
         tmp += L".tmp";
         std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
         out.exceptions(std::ios::failbit | std::ios::badbit);
-        out << "MusePiano 2\n"
+        out << "MusePiano 3\n"
             << s.active << ' ' << s.edit << ' ' << s.profiles.size() - builtinCount << '\n'
             << std::setprecision(17);
         for (size_t n = builtinCount; n < s.profiles.size(); ++n) {
@@ -248,13 +252,13 @@ bool readStore(Store &s, const std::filesystem::path &path, Str &error) {
         std::string magic;
         int version = 0, count = 0;
         in >> magic >> version >> next.active >> next.edit >> count;
-        unsigned storedBuiltins = version == 1 ? 2 : builtinCount;
-        int storedFields = version == 1 ? int(StrikeLife) + 1 : int(FieldCount);
-        if (magic != "MusePiano" || (version != 1 && version != 2) || count < 0 || count > 256 ||
-            next.active >= unsigned(count) + storedBuiltins || !next.edit || next.edit > 511)
+        if (magic == "MusePiano" && version != 3) {
+            error = L"配置版本不受支持。请手动迁移至 v3。保存新设置会替换当前文件。";
+            return false;
+        }
+        if (magic != "MusePiano" || count < 0 || count > 256 ||
+            next.active >= unsigned(count) + builtinCount || !next.edit || next.edit > 511)
             throw 0;
-        if (next.active >= storedBuiltins)
-            next.active += builtinCount - storedBuiltins;
         std::set<Str> names{L"简约", L"柔光"};
         while (count--) {
             Profile p;
@@ -266,11 +270,7 @@ bool readStore(Store &s, const std::filesystem::path &path, Str &error) {
                 throw 0;
             if (p.name.empty() || !names.insert(p.name).second)
                 throw 0;
-            for (int i = storedFields; i < FieldCount; ++i)
-                p.values[i] = specs[i].initial;
-            if (version == 1)
-                p.values[NoteSheenDirection] = 0;
-            for (int i = 0; i < storedFields; ++i) {
+            for (int i = 0; i < FieldCount; ++i) {
                 in >> p.values[i];
                 if (!accepts(Field(i), p.values[i]))
                     throw 0;
@@ -292,7 +292,7 @@ bool readStore(Store &s, const std::filesystem::path &path, Str &error) {
                     int f;
                     double v;
                     in >> f >> v;
-                    if (f < 0 || f >= storedFields || !localStyle(Field(f)) || !accepts(Field(f), v))
+                    if (f < 0 || f >= FieldCount || !localStyle(Field(f)) || !accepts(Field(f), v))
                         throw 0;
                     k.overrides[Field(f)] = v;
                 }

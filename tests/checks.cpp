@@ -2,7 +2,6 @@
 #include "render.hpp"
 #include <iostream>
 #include <fstream>
-#include <iomanip>
 #include <numbers>
 using namespace piano;
 static void check(bool ok, const char *name) {
@@ -11,7 +10,16 @@ static void check(bool ok, const char *name) {
         std::exit(1);
     }
 }
-int main() {
+int wmain(int argc, wchar_t** argv) {
+    if (argc == 2) {
+        Store parsed;
+        Str error;
+        check(std::filesystem::is_regular_file(argv[1]) && readStore(parsed, argv[1], error),
+              "configuration validation failed");
+        std::cout << "v3 OK: " << parsed.profiles.size() << " profiles, active index " << parsed.active
+                  << ", " << parsed.profiles.at(parsed.active).keys.size() << " active bindings\n";
+        return 0;
+    }
     auto store = defaults();
     check(store.profiles.size() == builtinCount, "presets");
     auto p = preset(Preset::Soft);
@@ -24,6 +32,10 @@ int main() {
     theme(p, 0x0BADC0);
     check(p.get(KeyW, p.keys[0]) == 93 && p.get(KeyW, p.keys[1]) == 52, "inheritance");
     check(unsigned(p.get(NoteBg, p.keys[1])) == 0x0BADC0AB, "theme and alpha");
+    p.values[KeySheenPeriod] = .6;
+    p.values[KeyBreathPeriod] = 2.4;
+    p.values[NoteSheenPeriod] = 1.25;
+    p.values[NoteBreathPeriod] = 7;
     store.profiles.push_back(p);
     store.active = builtinCount;
     auto dir = std::filesystem::temp_directory_path() /
@@ -36,25 +48,12 @@ int main() {
     store.profiles[builtinCount].values[X] = -880;
     check(writeStore(store, file, err) && readStore(actual, file, err) && actual == store,
           "atomic replacement");
-    {
-        // v1 的首个自建方案占用索引 2，且可以使用新版内置的名称。
-        std::ofstream old(file, std::ios::binary | std::ios::trunc);
-        old << std::setprecision(17) << "MusePiano 1\n2 312 1\n\"彩虹\" \"\" 1258756\n";
-        for (int i = 0; i <= StrikeLife; ++i)
-            old << p.values[i] << ' ';
-        old << "\n1\n32 \"自定义 D\" 1 " << int(KeyW) << " 87\n";
+    for (int version : {1, 2}) {
+        std::ofstream(file) << "MusePiano " << version << "\n0 312 0\n";
+        check(!readStore(actual, file, err) && actual == store, "old format must be rejected");
     }
-    check(readStore(actual, file, err) && actual.active == builtinCount, "v1 selection migration");
-    const auto &migrated = actual.profiles.at(actual.active);
-    check(migrated.name == L"彩虹" && actual.profiles[2].name != migrated.name &&
-              migrated.keys.at(0).label == L"自定义 D" && migrated.get(KeyW, migrated.keys[0]) == 87 &&
-              migrated.values[NoteSheenDirection] == 0 && !migrated.values[HeadLight],
-          "v1 profile migration");
-    auto upgraded = actual;
-    check(writeStore(upgraded, file, err) && readStore(actual, file, err) && upgraded == actual,
-          "v2 migration roundtrip");
-    std::ofstream(file) << "MusePiano 1\n2 312 1\ninvalid";
-    check(!readStore(actual, file, err) && actual == upgraded, "invalid config changed state");
+    std::ofstream(file) << "MusePiano 3\n3 312 1\ninvalid";
+    check(!readStore(actual, file, err) && actual == store, "invalid config changed state");
     std::filesystem::remove(file);
     std::filesystem::remove(dir);
     check(!accepts(Fps, 90) && !accepts(Width, -1) && !accepts(Bars, .3) && accepts(X, -900), "validation");

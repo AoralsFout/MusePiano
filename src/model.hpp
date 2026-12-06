@@ -47,7 +47,7 @@ enum Field {
     NoteBreath,
     SheenPower,
     BreathPower,
-    Period,
+    KeySheenPeriod,
     Flame,
     FlameColor,
     FlameLife,
@@ -77,6 +77,9 @@ enum Field {
     HaloColor,
     HeadLight,
     HeadColor,
+    KeyBreathPeriod,
+    NoteSheenPeriod,
+    NoteBreathPeriod,
     FieldCount
 };
 struct Spec {

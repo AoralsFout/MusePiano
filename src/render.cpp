@@ -211,10 +211,19 @@ bool Renderer::draw(HWND hwnd, const Profile &p, Audio &audio, bool editing, dou
         else
             target->FillEllipse(e, brush.Get());
     };
-    float phase = float(std::fmod(now / v[Period], 1.)), pulse = .5f + .5f * std::sin(phase * 6.2831853f);
-    auto surfaceColor = [&](D2D1_COLOR_F c, bool breath) {
-        if (breath)
-            c.a *= 1 - V(BreathPower) * .01f * pulse;
+    auto phaseOf = [&](Field period) { return float(std::fmod(now / v[period], 1.)); };
+    auto breathOpacity = [&](Field enabled, Field period) {
+        if (!v[enabled])
+            return 1.f;
+        float pulse = .5f + .5f * std::sin(phaseOf(period) * 2 * std::numbers::pi_v<float>);
+        return 1 - V(BreathPower) * .01f * pulse;
+    };
+    float keyOpacity = breathOpacity(KeyBreath, KeyBreathPeriod);
+    float noteOpacity = breathOpacity(NoteBreath, NoteBreathPeriod);
+    float keyPhase = v[KeySheen] ? phaseOf(KeySheenPeriod) : 0.f;
+    float notePhase = v[NoteSheen] ? phaseOf(NoteSheenPeriod) : 0.f;
+    auto surfaceColor = [](D2D1_COLOR_F c, float opacity) {
+        c.a *= opacity;
         return c;
     };
     float seam = worldH - pad - maxH;
@@ -223,7 +232,7 @@ bool Renderer::draw(HWND hwnd, const Profile &p, Audio &audio, bool editing, dou
         float rad = std::min({radius, w * .5f, (bottom - top) * .5f});
         return D2D1::RoundedRect(rect, rad, rad);
     };
-    auto sheen = [&](float x, float top, float w, float bottom, float radius, Field direction) {
+    auto sheen = [&](float x, float top, float w, float bottom, float radius, Field direction, float phase) {
         if (!prepareSheen())
             return;
         float spacing = V(SheenSpacing), step = spacing / waveTile;
@@ -299,10 +308,10 @@ bool Renderer::draw(HWND hwnd, const Profile &p, Audio &audio, bool editing, dou
                     }
                 }
                 block(q.x - q.note / 2, visibleHead, q.note, tail, get(NoteRadius),
-                      surfaceColor(color(p.get(NoteBg, k)), v[NoteBreath] != 0), color(p.get(NoteEdge, k)),
+                      surfaceColor(color(p.get(NoteBg, k)), noteOpacity), color(p.get(NoteEdge, k)),
                       get(NoteLine));
                 if (v[NoteSheen])
-                    sheen(q.x - q.note / 2, visibleHead, q.note, tail, get(NoteRadius), NoteSheenDirection);
+                    sheen(q.x - q.note / 2, visibleHead, q.note, tail, get(NoteRadius), NoteSheenDirection, notePhase);
                 if (get(HeadLight) && head + depth > 0)
                     headLight(q, head, tail, get(NoteRadius), depth);
             }
@@ -366,10 +375,10 @@ bool Renderer::draw(HWND hwnd, const Profile &p, Audio &audio, bool editing, dou
         }
         auto blend = [&](Field a, Field b) { return mix(color(p.get(a, k)), color(p.get(b, k)), q.active); };
         block(q.x - q.w / 2, seam, q.w, seam + q.h, get(KeyRadius),
-              surfaceColor(blend(KeyBg, ActiveBg), v[KeyBreath] != 0), blend(KeyEdge, ActiveEdge),
+              surfaceColor(blend(KeyBg, ActiveBg), keyOpacity), blend(KeyEdge, ActiveEdge),
               get(KeyLine));
         if (v[KeySheen])
-            sheen(q.x - q.w / 2, seam, q.w, seam + q.h, get(KeyRadius), KeySheenDirection);
+            sheen(q.x - q.w / 2, seam, q.w, seam + q.h, get(KeyRadius), KeySheenDirection, keyPhase);
         if (!k.label.empty()) {
             auto &layout = labels[k.label];
             if (!layout)

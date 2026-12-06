@@ -218,7 +218,7 @@ void App::popup() {
         PostMessageW(overlay, WM_COMMAND, id, 0);
     PostMessageW(overlay, WM_NULL, 0, 0);
 }
-void keyboardPacket(const RAWINPUT &data, UINT bytes) {
+void keyboardPacket(const RAWINPUT &data, UINT bytes, HWND foreground) {
     if (bytes == UINT(-1) || bytes < offsetof(RAWINPUT, data) + sizeof(RAWKEYBOARD) ||
         data.header.dwType != RIM_TYPEKEYBOARD)
         return;
@@ -235,17 +235,22 @@ void keyboardPacket(const RAWINPUT &data, UINT bytes) {
     if (!scan || scan > 511)
         return;
     bool down = !(k.Flags & RI_KEY_BREAK);
-    HWND fg = GetForegroundWindow();
-    bool inSettings = app.settings && (fg == app.settings || GetAncestor(fg, GA_ROOTOWNER) == app.settings);
+    bool inSettings = app.settings &&
+                      (foreground == app.settings || GetAncestor(foreground, GA_ROOTOWNER) == app.settings);
+    if (scan == app.recordingKeyHeld) {
+        if (down)
+            return;
+        app.recordingKeyHeld = 0;
+    }
     if (app.recording && inSettings && down) {
+        app.recordingKeyHeld = scan;
         app.recorded(scan);
         return;
     }
+    wchar_t focusClass[48]{};
+    bool typing = inSettings && down && GetClassNameW(GetFocus(), focusClass, 48) &&
+                  _wcsicmp(focusClass, L"Edit") == 0;
     if (scan == app.editScan) {
-        wchar_t cls[48]{};
-        HWND focus = GetFocus();
-        if (focus)
-            GetClassNameW(focus, cls, 48);
         RECT overlayRect{}, settingsRect{};
         POINT cursor{};
         GetWindowRect(app.overlay, &overlayRect);
@@ -253,11 +258,11 @@ void keyboardPacket(const RAWINPUT &data, UINT bytes) {
             GetWindowRect(app.settings, &settingsRect);
         GetCursorPos(&cursor);
         bool overLayout = PtInRect(&overlayRect, cursor) && !PtInRect(&settingsRect, cursor);
-        if (!down || (app.visible && (!inSettings || overLayout || _wcsicmp(cls, L"Edit") != 0)))
+        if (!down || (app.visible && (overLayout || !typing)))
             app.editMode(down);
         return;
     }
-    if (!app.visible || (down && inSettings && GetFocus() != app.trial))
+    if (!app.visible || typing)
         return;
     if (app.renderer.input(app.draft, scan, down, seconds()))
         app.draw();
@@ -266,7 +271,7 @@ static void raw(HRAWINPUT handle) {
     RAWINPUT data{};
     UINT size = sizeof(data);
     UINT bytes = GetRawInputData(handle, RID_INPUT, &data, &size, sizeof(RAWINPUTHEADER));
-    keyboardPacket(data, bytes);
+    keyboardPacket(data, bytes, GetForegroundWindow());
 }
 static void geometry() {
     RECT r;
@@ -315,6 +320,7 @@ LRESULT CALLBACK overlayProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         raw(reinterpret_cast<HRAWINPUT>(l));
         break;
     case WM_INPUT_DEVICE_CHANGE:
+        app.recordingKeyHeld = 0;
         app.renderer.clear();
         app.editMode(false);
         app.draw();
