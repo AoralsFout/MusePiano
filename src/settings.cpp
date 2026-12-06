@@ -1,9 +1,11 @@
 #include "app.hpp"
 #include "control_ids.hpp"
+#undef GetCurrentTime // WinUser 宏与 WinUI 的 Storyboard 方法同名。
 #include "winui_host.hpp"
 #include <Microsoft.UI.Dispatching.Interop.h>
 #include <winrt/Microsoft.UI.Interop.h>
 #include <dwmapi.h>
+#include <winrt/Microsoft.UI.Composition.h>
 #include <winrt/Microsoft.UI.Content.h>
 #include <winrt/Microsoft.UI.Dispatching.h>
 #include <winrt/Microsoft.UI.Xaml.Automation.h>
@@ -14,10 +16,13 @@
 #include <winrt/Microsoft.UI.Xaml.Input.h>
 #include <winrt/Microsoft.UI.Xaml.Markup.h>
 #include <winrt/Microsoft.UI.Xaml.Media.h>
+#include <winrt/Microsoft.UI.Xaml.Media.Animation.h>
 #include <winrt/Microsoft.UI.Xaml.XamlTypeInfo.h>
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.System.h>
+#include <winrt/Windows.UI.ViewManagement.h>
+#include <chrono>
 #include <cwctype>
 #include <functional>
 #include <sstream>
@@ -93,6 +98,8 @@ struct View {
     ux::ContentDialog dialog{nullptr};
     ux::Grid root{nullptr};
     ux::ScrollViewer scroll{nullptr};
+    ux::Grid scrollContent{nullptr};
+    winrt::Microsoft::UI::Composition::Vector3KeyFrameAnimation pageSlide{nullptr};
     ux::StackPanel previewKeys{nullptr};
     ux::TextBlock description{nullptr};
 } ui;
@@ -144,15 +151,7 @@ ux::Primitives::Selector selector(int id) { return control<ux::Primitives::Selec
 int selection(int id) { return selector(id).SelectedIndex(); }
 void choose(int id, int index) { selector(id).SelectedIndex(index); }
 void item(int id, const Str &label) {
-    if (id == KeyList) {
-        ux::ListViewItem row;
-        row.Content(box_value(hstring{label}));
-        selector(id).Items().Append(row);
-    } else
-        selector(id).Items().Append(box_value(hstring{label}));
-}
-void renameItem(int id, int index, const Str &label) {
-    selector(id).Items().GetAt(index).as<ux::ListViewItem>().Content(box_value(hstring{label}));
+    selector(id).Items().Append(box_value(hstring{label}));
 }
 void empty(int id) { selector(id).Items().Clear(); }
 Str format(Field f, double x) {
@@ -271,24 +270,27 @@ void changed(Field f, double v) {
     describeField(f);
     status();
 }
-void listKeys() {
-    Sync lock;
-    empty(KeyList);
-    for (const auto &k : app.draft.keys) {
-        item(KeyList, keyName(k.scan) + L"    " + k.label);
-        selector(KeyList).Items().GetAt(selector(KeyList).Items().Size() - 1)
-            .as<ux::ListViewItem>().Tag(box_value(k.scan));
-    }
+ux::ListViewItem keyRow(const Key &key);
+void updateKeyActions() {
+    auto key = selectedKey(ui.index);
+    enable(Remove, key);
+    enable(Up, ui.index > 0);
+    enable(Down, key && ui.index + 1 < int(app.draft.keys.size()));
+}
+void selectKey() {
     ui.index = std::min(ui.index, int(app.draft.keys.size()) - 1);
     if (ui.index < 0 && !app.draft.keys.empty())
         ui.index = 0;
     choose(KeyList, ui.index);
-    auto k = selectedKey(ui.index);
-    caption(Label, k ? k->label : L"");
-    enable(Label, k);
-    enable(Remove, k);
-    enable(Up, ui.index > 0);
-    enable(Down, k && ui.index + 1 < int(app.draft.keys.size()));
+    updateKeyActions();
+}
+void listKeys() {
+    Sync lock;
+    auto items = selector(KeyList).Items();
+    items.Clear();
+    for (const auto &key : app.draft.keys)
+        items.Append(keyRow(key));
+    selectKey();
 }
 void populateSources() {
     Sync lock;
@@ -335,20 +337,30 @@ void moveKey(int from, int to) {
     auto &keys = app.draft.keys;
     if (from < 0 || to < 0 || to >= int(keys.size()) || from == to)
         return;
+    Sync lock;
+    auto list = control<ux::ListView>(KeyList);
+    auto items = list.Items();
+    auto item = items.GetAt(from);
     auto k = std::move(keys[from]);
     keys.erase(keys.begin() + from);
     keys.insert(keys.begin() + to, std::move(k));
+    items.RemoveAt(from);
+    items.InsertAt(to, item);
     ui.index = to;
     ui.scope = -1;
-    listKeys();
+    selectKey();
+    list.ScrollIntoView(item);
     app.apply();
     status();
 }
 void finishDrag() {
+    Sync lock;
     auto list = selector(KeyList);
     auto &keys = app.draft.keys;
-    if (list.Items().Size() != keys.size())
+    if (list.Items().Size() != keys.size()) {
+        listKeys();
         return;
+    }
     auto prior = selectedKey(ui.index);
     unsigned selectedScan = prior ? prior->scan : 0;
     std::vector<Key> ordered;
@@ -356,15 +368,17 @@ void finishDrag() {
     for (const auto &entry : list.Items()) {
         auto scan = unbox_value<unsigned>(entry.as<ux::ListViewItem>().Tag());
         auto match = std::find_if(keys.begin(), keys.end(), [scan](const Key &key) { return key.scan == scan; });
-        if (match == keys.end())
+        if (match == keys.end()) {
+            listKeys();
             return;
+        }
         if (scan == selectedScan)
             ui.index = int(ordered.size());
         ordered.push_back(*match);
     }
     keys = std::move(ordered);
     ui.scope = -1;
-    listKeys();
+    selectKey();
     app.apply();
     status();
 }
@@ -567,6 +581,18 @@ void fieldEvent(Field f, Event event, const winrt::Windows::Foundation::IInspect
             changed(f, specs[f].kind == FrameRate ? 60 * (index + 1) : index);
     }
 }
+ux::TextBox fieldEdit(Field field) {
+    ux::TextBox input;
+    input.TextChanged([field](const auto &sender, const auto &) { fieldEvent(field, Event::Text, sender); });
+    input.LostFocus([field](const auto &sender, const auto &) { fieldEvent(field, Event::LostFocus, sender); });
+    return input;
+}
+void setFieldInput(Field field, const ux::Control &input) {
+    ui.fields[field].input = input;
+    AutomationProperties::SetName(input, specs[field].label);
+    AutomationProperties::SetAutomationId(input, L"field-" + winrt::to_hstring(int(field)));
+    input.VerticalAlignment(xaml::VerticalAlignment::Center);
+}
 ux::Border fieldCard(Field f) {
     const auto &spec = specs[f];
     auto &field = ui.fields[f];
@@ -576,13 +602,11 @@ ux::Border fieldCard(Field f) {
     switch (spec.kind) {
     case Number:
     case Color: {
-        ux::TextBox input;
+        auto input = fieldEdit(f);
         input.Width(spec.kind == Color ? 114 : 108);
         if (spec.kind == Color)
             input.MaxLength(9);
-        input.TextChanged([f](const auto &sender, const auto &) { fieldEvent(f, Event::Text, sender); });
-        input.LostFocus([f](const auto &sender, const auto &) { fieldEvent(f, Event::LostFocus, sender); });
-        field.input = input;
+        setFieldInput(f, input);
         if (spec.kind == Color)
             glyph = L"\uE790";
         break;
@@ -593,7 +617,7 @@ ux::Border fieldCard(Field f) {
         input.OnContent(box_value(hstring{L"开"}));
         input.OffContent(box_value(hstring{L"关"}));
         input.Toggled([f](const auto &sender, const auto &) { fieldEvent(f, Event::Action, sender); });
-        field.input = input;
+        setFieldInput(f, input);
         glyph = L"\uE95D";
         break;
     }
@@ -606,14 +630,11 @@ ux::Border fieldCard(Field f) {
         input.Items().Append(box_value(hstring{fps ? L"120 FPS" : L"竖向"}));
         input.SelectionChanged(
             [f](const auto &sender, const auto &) { fieldEvent(f, Event::Selection, sender); });
-        field.input = input;
+        setFieldInput(f, input);
         glyph = fps ? L"\uE916" : L"\uE8AB";
         break;
     }
     }
-    AutomationProperties::SetName(field.input, spec.label);
-    AutomationProperties::SetAutomationId(field.input, L"field-" + winrt::to_hstring(int(f)));
-    field.input.VerticalAlignment(xaml::VerticalAlignment::Center);
     children(actions, {field.input});
     if (spec.kind == Color) {
         ux::Button pick;
@@ -654,6 +675,21 @@ ux::Border fieldCard(Field f) {
     }
     return settingRow(spec.label, field.description, actions, glyph);
 }
+ux::Border geometryRow(const wchar_t *title, const wchar_t *glyph, Field first, Field second) {
+    auto inputs = stack(16, true);
+    for (Field field : {first, second}) {
+        auto edit = fieldEdit(field);
+        edit.Header(box_value(hstring{specs[field].label}));
+        setFieldInput(field, edit);
+        auto entry = stack(4);
+        entry.Width(128);
+        auto &description = ui.fields[field].description;
+        description = secondary(fieldDescription(field));
+        children(entry, {edit, description});
+        children(inputs, {entry});
+    }
+    return settingRow(title, ux::TextBlock{nullptr}, inputs, glyph);
+}
 void fieldSection(Page page, const wchar_t *title, std::initializer_list<Field> fields) {
     auto group = section(ui.pages[page].body, title);
     for (Field field : fields)
@@ -675,6 +711,24 @@ void refreshPreviewKeys() {
     else if (keys.size() > 6)
         children(ui.previewKeys, {secondary(L"+" + std::to_wstring(keys.size() - 6))});
 }
+void slidePage() {
+    if (ui.pageSlide)
+        ui.scrollContent.StopAnimation(ui.pageSlide);
+    if (!winrt::Windows::UI::ViewManagement::UISettings().AnimationsEnabled())
+        return;
+    if (!ui.pageSlide) {
+        using namespace winrt::Microsoft::UI::Composition;
+        auto visual = xaml::Hosting::ElementCompositionPreview::GetElementVisual(ui.scrollContent);
+        auto compositor = visual.Compositor();
+        ui.pageSlide = compositor.CreateVector3KeyFrameAnimation();
+        ui.pageSlide.Target(L"Translation");
+        ui.pageSlide.Duration(std::chrono::milliseconds(200));
+        ui.pageSlide.StopBehavior(AnimationStopBehavior::SetToFinalValue);
+        ui.pageSlide.InsertKeyFrame(0.0f, {0.0f, 24.0f, 0.0f});
+        ui.pageSlide.InsertKeyFrame(1.0f, {}, compositor.CreateCubicBezierEasingFunction({0.16f, 1.0f}, {0.3f, 1.0f}));
+    }
+    ui.scrollContent.StartAnimation(ui.pageSlide);
+}
 void visit(Page next) {
     if (next == ui.page)
         return;
@@ -694,6 +748,7 @@ void visit(Page next) {
     control<ux::NavigationView>(Pages).SelectedItem(ui.pages[next].nav);
     refreshPage();
     ui.scroll.ChangeView(nullptr, 0.0, nullptr, true);
+    slidePage();
 }
 void homePage() {
     using enum xaml::GridUnitType;
@@ -757,6 +812,61 @@ void homePage() {
     children(themeActions, {button(ThemePick, L"主题色"), button(ThemeApply, L"应用到全部颜色")});
     children(theme, {settingRow(L"方案主题色", L"统一方案配色并保留每项透明度。", themeActions, L"\uE790")});
 }
+std::optional<int> keyRowIndex(const ux::ListViewItem &item) {
+    if (!item || !ui.root || ui.sync || ui.page != BindingsPage)
+        return {};
+    unsigned index;
+    if (!selector(KeyList).Items().IndexOf(item, index))
+        return {};
+    auto key = selectedKey(int(index));
+    if (!key || key->scan != unbox_value<unsigned>(item.Tag()))
+        return {};
+    return int(index);
+}
+ux::ListViewItem keyRow(const Key &key) {
+    using enum xaml::GridUnitType;
+    auto name = keyName(key.scan);
+    ux::ListViewItem item;
+    item.Tag(box_value(key.scan));
+    item.HorizontalContentAlignment(xaml::HorizontalAlignment::Stretch);
+    item.ContentTransitions(xaml::Media::Animation::TransitionCollection());
+    AutomationProperties::SetName(item, hstring{name});
+    AutomationProperties::SetAutomationId(item, L"key-" + winrt::to_hstring(key.scan));
+    ux::Grid row;
+    row.ColumnSpacing(12);
+    column(row, 96, Pixel);
+    column(row, 1, Star);
+    auto physicalKey = label(name);
+    physicalKey.VerticalAlignment(xaml::VerticalAlignment::Center);
+    place(row, physicalKey, 0, 0);
+    ux::TextBox editor;
+    editor.Width(216);
+    editor.HorizontalAlignment(xaml::HorizontalAlignment::Left);
+    editor.Text(hstring{key.label});
+    editor.MaxLength(48);
+    editor.PlaceholderText(L"显示文字");
+    AutomationProperties::SetName(editor, hstring{name + L" 的显示文字"});
+    AutomationProperties::SetAutomationId(editor, L"key-label-" + winrt::to_hstring(key.scan));
+    editor.GotFocus([weak = winrt::make_weak(item)](const auto &, const auto &) {
+        if (auto index = keyRowIndex(weak.get()))
+            choose(KeyList, *index);
+    });
+    editor.TextChanged([weak = winrt::make_weak(item)](const winrt::Windows::Foundation::IInspectable &sender,
+                                                     const ux::TextChangedEventArgs &) {
+        if (auto index = keyRowIndex(weak.get())) {
+            auto &key = app.draft.keys[*index];
+            const auto text = sender.as<ux::TextBox>().Text();
+            if (key.label != std::wstring_view{text}) {
+                key.label = std::wstring_view{text};
+                app.apply(false, true);
+                status();
+            }
+        }
+    });
+    place(row, editor, 0, 1);
+    item.Content(row);
+    return item;
+}
 void bindingsPage() {
     auto body = ui.pages[BindingsPage].body;
     auto add = button(Add, L"添加按键");
@@ -764,6 +874,7 @@ void bindingsPage() {
     auto keys = list(KeyList, L"按键顺序");
     keys.MinHeight(84);
     keys.MaxHeight(232);
+    keys.ItemContainerTransitions(xaml::Media::Animation::TransitionCollection());
     keys.CanDragItems(true);
     keys.CanReorderItems(true);
     keys.AllowDrop(true);
@@ -782,18 +893,15 @@ void bindingsPage() {
     auto actions = stack(8, true);
     actions.HorizontalAlignment(xaml::HorizontalAlignment::Right);
     children(actions, {button(Up, L"上移"), button(Down, L"下移"), button(Remove, L"移除按键")});
-    children(order, {secondary(L"拖动按键调整顺序，也可以使用上移和下移。"), keys, actions});
+    children(order, {secondary(L"拖动按键调整顺序，或使用上移和下移。按键旁可编辑显示文字。"), keys, actions});
     children(tracks, {card(order)});
-    auto name = edit(Label, L"显示文字", 48);
-    name.Width(200);
-    children(tracks, {settingRow(L"显示文字", L"自定义选中按键的键帽文字。", name, L"\uE70F")});
 }
 void createPages() {
     homePage();
     auto window = section(ui.pages[WindowPage].body, L"覆盖层");
     children(window, {settingRow(L"窗口编辑键", L"按住此键可以移动或缩放覆盖层。", button(Bind, L"录入"), L"\uE765")});
-    for (Field field : {X, Y, Width, Height})
-        children(window, {fieldCard(field)});
+    children(window, {geometryRow(L"窗口位置", L"\uE7C2", X, Y),
+                      geometryRow(L"窗口尺寸", L"\uE740", Width, Height)});
     fieldSection(WindowPage, L"音符与动画", {Reverse, Gap, Speed, Fps});
 
     bindingsPage();
@@ -846,8 +954,10 @@ std::vector<SearchResult> findSettings(Str query) {
     add(L"方案名称", HomePage, {}, Name);
     add(L"方案主题色", HomePage, {}, ThemePick);
     add(L"窗口编辑键", WindowPage, {}, Bind);
+    add(L"窗口位置", WindowPage, X);
+    add(L"窗口尺寸", WindowPage, Width);
     add(L"添加按键", BindingsPage, {}, Add);
-    add(L"显示文字", BindingsPage, {}, Label);
+    add(L"显示文字", BindingsPage, {}, KeyList);
     add(L"采集来源", SpectrumPage, {}, Source);
     for (int p = WindowPage; p < PageCount; ++p)
         for (int i = 0; i < FieldCount; ++i)
@@ -895,6 +1005,15 @@ ux::AutoSuggestBox searchBox() {
         ui.root.UpdateLayout();
         xaml::FrameworkElement element = target.field ? ui.fields[*target.field].input :
             target.controlId ? control(target.controlId) : control(Heading);
+        if (target.controlId == KeyList) {
+            auto list = element.as<ux::ListView>();
+            if (auto item = list.SelectedItem().try_as<ux::ListViewItem>()) {
+                list.ScrollIntoView(item);
+                ui.root.UpdateLayout();
+                element = item.Content().as<ux::Grid>().Children().GetAt(1).as<ux::TextBox>();
+            } else
+                element = control(Add);
+        }
         element.StartBringIntoView();
         if (auto action = element.try_as<ux::Control>())
             action.Focus(xaml::FocusState::Programmatic);
@@ -995,9 +1114,9 @@ void createControls() {
     ui.scroll.VerticalScrollBarVisibility(ux::ScrollBarVisibility::Auto);
     ui.scroll.HorizontalContentAlignment(xaml::HorizontalAlignment::Stretch);
     // 滚动区占满视口，由内部网格将限宽正文居中。
-    ux::Grid viewportContent;
-    children(viewportContent, {body});
-    ui.scroll.Content(viewportContent);
+    ui.scrollContent = ux::Grid();
+    children(ui.scrollContent, {body});
+    ui.scroll.Content(ui.scrollContent);
     place(pane, ui.scroll, 1);
     createPages();
 
@@ -1070,24 +1189,7 @@ void command(int id, Event event) {
     }
     if (id == KeyList && event == Event::Selection) {
         ui.index = selection(KeyList);
-        Sync lock;
-        auto k = selectedKey(ui.index);
-        caption(Label, k ? k->label : L"");
-        enable(Label, k);
-        enable(Remove, k);
-        enable(Up, ui.index > 0);
-        enable(Down, k && ui.index + 1 < int(app.draft.keys.size()));
-        return;
-    }
-    if (id == Label && event == Event::Text) {
-        if (auto k = selectedKey(ui.index)) {
-            k->label = content(Label);
-            Sync lock;
-            auto label = keyName(k->scan) + L"    " + k->label;
-            renameItem(KeyList, ui.index, label);
-            app.apply(false, true);
-            status();
-        }
+        updateKeyActions();
         return;
     }
     if (event != Event::Action)
@@ -1277,6 +1379,8 @@ void releaseSettingsView() {
     }
     ui.root = nullptr;
     ui.scroll = nullptr;
+    ui.scrollContent = nullptr;
+    ui.pageSlide = nullptr;
     ui.description = nullptr;
     ui.previewKeys = nullptr;
     ui.fields = {};

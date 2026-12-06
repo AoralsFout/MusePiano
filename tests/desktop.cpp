@@ -627,6 +627,18 @@ int wmain(int argc, wchar_t **argv) {
                    editor.left >= window.left && editor.top >= window.top && editor.right <= window.right &&
                    editor.bottom > editor.top && editor.bottom < save.top && save.bottom <= window.bottom;
         }), "search focuses the visible inline editor above the fixed footer at compact width");
+        for (auto [first, second] : {std::pair{X, Y}, std::pair{Width, Height}}) {
+            auto left = automation.field(settings, first);
+            auto right = automation.field(settings, second);
+            require(waitUntil([&] {
+                RECT leftBounds{}, rightBounds{};
+                return SUCCEEDED(left->get_CurrentBoundingRectangle(&leftBounds)) &&
+                       SUCCEEDED(right->get_CurrentBoundingRectangle(&rightBounds)) &&
+                       leftBounds.bottom > leftBounds.top && rightBounds.bottom > rightBounds.top &&
+                       leftBounds.top == rightBounds.top && leftBounds.right < rightBounds.left &&
+                       rightBounds.right <= window.right;
+            }), "paired geometry editors share a visible row in the compact window");
+        }
         automation.setText(width, L"604");
         require(waitUntil([&] {
             GetWindowRect(overlay, &preview);
@@ -664,6 +676,21 @@ int wmain(int argc, wchar_t **argv) {
         SendMessageW(overlay, WM_COMMAND, ProfileMenu + static_cast<unsigned>(Preset::Rainbow), 0);
         SendMessageW(overlay, WM_COMMAND, OpenSettings, 0);
         settings = waitWindow(L"MusePiano.Settings", process.dwProcessId);
+        automation.searchFor(settings, L"显示文字");
+        auto dLabel = automation.control(settings, L"key-label-32");
+        auto fLabel = automation.control(settings, L"key-label-33");
+        require(waitUntil([&] {
+            BOOL focused = FALSE;
+            return SUCCEEDED(dLabel->get_CurrentHasKeyboardFocus(&focused)) && focused;
+        }), "search focuses the selected key's inline label editor");
+        require(SUCCEEDED(fLabel->SetFocus()), "focus a different key's inline label editor");
+        automation.setText(fLabel, L"第二键");
+        auto moveUp = automation.control(settings, Up);
+        require(waitUntil([&] {
+            BOOL enabled = FALSE;
+            return SUCCEEDED(moveUp->get_CurrentIsEnabled(&enabled)) && enabled;
+        }), "focusing a key's label selects its track for reordering");
+        automation.press(settings, Up);
         automation.page(settings, L"表面动画");
         automation.chooseDirection(settings);
         automation.page(settings, L"音符样式");
@@ -674,6 +701,10 @@ int wmain(int argc, wchar_t **argv) {
                     loaded.profiles[loaded.active].values[HeadLight] == 0 &&
                     loaded.profiles[loaded.active].values[NoteHalo] == 1,
                 "independent lights and saved wave direction");
+        const auto &keys = loaded.profiles[loaded.active].keys;
+        require(keys.size() == 4 && keys[0].scan == 0x21 && keys[0].label == L"第二键" &&
+                    keys[1].scan == 0x20 && keys[1].label == L"D",
+                "editing a key inline and moving it preserves the label on that physical key");
         SendMessageW(settings, WM_CLOSE, 0, 0);
         automation.press(openTray(), Exit);
         automation.disconnect();
