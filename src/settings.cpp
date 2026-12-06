@@ -17,6 +17,7 @@
 #include <winrt/Microsoft.UI.Xaml.Markup.h>
 #include <winrt/Microsoft.UI.Xaml.Media.h>
 #include <winrt/Microsoft.UI.Xaml.Media.Animation.h>
+#include <winrt/Microsoft.UI.Xaml.Media.Imaging.h>
 #include <winrt/Microsoft.UI.Xaml.XamlTypeInfo.h>
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Foundation.Collections.h>
@@ -45,6 +46,8 @@ using winui::style;
 
 enum class Event { Action, Selection, Text, LostFocus, DropDown };
 constexpr wchar_t settingsClass[] = L"MusePiano.Settings";
+constexpr UINT_PTR settingsRevealTimer = 1;
+constexpr UINT settingsRevealTimeoutMs = 400;
 enum Page {
     HomePage,
     WindowPage,
@@ -89,7 +92,8 @@ struct SearchResult {
 struct View {
     Page page = HomePage;
     int index = 0, scope = -1;
-    bool sync = false, restoreHidden = false;
+    bool sync = false, restoreHidden = false, opening = false;
+    COLORREF hostBackground = RGB(243, 243, 243);
     std::vector<Str> sources;
     std::array<winrt::Windows::Foundation::IInspectable, ControlCount - Profiles> elements;
     std::array<FieldView, FieldCount> fields;
@@ -100,6 +104,7 @@ struct View {
     ux::ScrollViewer scroll{nullptr};
     ux::Grid scrollContent{nullptr};
     winrt::Microsoft::UI::Composition::Vector3KeyFrameAnimation pageSlide{nullptr};
+    winrt::Windows::Foundation::IAsyncAction startupRender{nullptr};
     ux::StackPanel previewKeys{nullptr};
     ux::TextBlock description{nullptr};
 } ui;
@@ -1397,7 +1402,68 @@ void attach(xaml::Hosting::DesktopWindowXamlSource &island, HWND host, const xam
 }
 
 namespace {
+bool cloakSettings(HWND window, BOOL cloak) {
+    return SUCCEEDED(DwmSetWindowAttribute(window, DWMWA_CLOAK, &cloak, sizeof(cloak)));
+}
+void stopSettingsReveal() {
+    ui.opening = false;
+    if (auto render = std::exchange(ui.startupRender, nullptr)) {
+        if (render.Status() == winrt::Windows::Foundation::AsyncStatus::Started)
+            render.Cancel();
+    }
+    if (app.settings)
+        KillTimer(app.settings, settingsRevealTimer);
+}
+void revealSettings(bool frameRendered) {
+    if (!ui.opening || !app.settings)
+        return;
+    stopSettingsReveal();
+    if (frameRendered)
+        DwmFlush();
+    cloakSettings(app.settings, FALSE);
+    ShowWindow(app.settings, SW_SHOW);
+    SetForegroundWindow(app.settings);
+    ui.pages[ui.page].nav.Focus(xaml::FocusState::Programmatic);
+}
+void prepareSettingsFrame() {
+    auto root = winrt::make_weak(ui.root);
+    ui.root.DispatcherQueue().TryEnqueue([root] {
+        auto current = root.get();
+        if (!current || current != ui.root || !ui.opening)
+            return;
+        try {
+            ui.island.SystemBackdrop(xaml::Media::MicaBackdrop());
+            current.Background(xaml::Media::SolidColorBrush(winrt::Windows::UI::Color{}));
+        } catch (const winrt::hresult_error &) {
+        }
+        current.UpdateLayout();
+        try {
+            // 遮蔽的岛不一定收到屏幕绘制回调，主动请求一次离屏绘制并等待结果。
+            xaml::Media::Imaging::RenderTargetBitmap frame;
+            ui.startupRender = frame.RenderAsync(current, 1, 1);
+            ui.startupRender.Completed([root, frame, queue = current.DispatcherQueue()](const auto &, auto status) {
+                if (status != winrt::Windows::Foundation::AsyncStatus::Completed)
+                    return;
+                queue.TryEnqueue([root, frame] {
+                    if (auto current = root.get(); current && current == ui.root && frame.PixelWidth() > 0)
+                        revealSettings(true);
+                });
+            });
+        } catch (const winrt::hresult_error &) {
+        }
+    });
+}
+void hideSettings(HWND window) {
+    if (!IsWindowVisible(window))
+        return;
+    cloakSettings(window, TRUE);
+    ShowWindow(window, SW_HIDE);
+    DwmFlush();
+}
 void releaseSettingsView() {
+    stopSettingsReveal();
+    if (app.settings)
+        hideSettings(app.settings);
     if (ui.dialog) {
         ui.dialog.Hide();
         ui.dialog = nullptr;
@@ -1418,6 +1484,22 @@ void releaseSettingsView() {
 }
 LRESULT CALLBACK settingsProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     switch (m) {
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_PAINT: {
+        PAINTSTRUCT paint{};
+        HDC dc = BeginPaint(h, &paint);
+        SetDCBrushColor(dc, ui.hostBackground);
+        FillRect(dc, &paint.rcPaint, static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+        EndPaint(h, &paint);
+        return 0;
+    }
+    case WM_TIMER:
+        if (w == settingsRevealTimer && h == app.settings) {
+            revealSettings(false);
+            return 0;
+        }
+        break;
     case WM_SIZE:
         if (w != SIZE_MINIMIZED)
             winui::resize(ui.island, h);
@@ -1481,8 +1563,10 @@ void shutdownWinui() {
 }
 bool App::openSettings(Str &error) {
     if (settings) {
-        ShowWindow(settings, SW_RESTORE);
-        SetForegroundWindow(settings);
+        if (!ui.opening) {
+            ShowWindow(settings, SW_RESTORE);
+            SetForegroundWindow(settings);
+        }
         return true;
     }
     const wchar_t *stage = L"初始化 WinUI";
@@ -1524,29 +1608,22 @@ bool App::openSettings(Str &error) {
             if (!app.settings || sender != ui.root)
                 return;
             BOOL dark = sender.ActualTheme() == xaml::ElementTheme::Dark;
+            ui.hostBackground = dark ? RGB(32, 32, 32) : RGB(243, 243, 243);
             DwmSetWindowAttribute(app.settings, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
+            InvalidateRect(app.settings, nullptr, FALSE);
         };
         ui.root.ActualThemeChanged(titleTheme);
         titleTheme(ui.root, nullptr);
+        ui.opening = true;
+        winrt::check_bool(SetTimer(settings, settingsRevealTimer, settingsRevealTimeoutMs, nullptr) != 0);
+        // 保持窗口可参与合成，同时在首帧就绪前不让它出现在桌面上。
+        if (cloakSettings(settings, TRUE))
+            ShowWindow(settings, SW_SHOWNOACTIVATE);
+        prepareSettingsFrame();
         ui.restoreHidden = !visible;
         clearBar();
         if (!visible)
             visibility();
-        ShowWindow(settings, SW_SHOW);
-        SetForegroundWindow(settings);
-        ui.root.UpdateLayout();
-        // 等岛的消息循环开始分派后再启用云母，并在失败时保留主题底色。
-        ui.root.DispatcherQueue().TryEnqueue([root = winrt::make_weak(ui.root)] {
-            auto current = root.get();
-            if (!current || current != ui.root)
-                return;
-            try {
-                ui.island.SystemBackdrop(xaml::Media::MicaBackdrop());
-                current.Background(xaml::Media::SolidColorBrush(winrt::Windows::UI::Color{}));
-            } catch (const winrt::hresult_error &) {
-            }
-        });
-        ui.pages[ui.page].nav.Focus(xaml::FocusState::Programmatic);
         return true;
     } catch (const winrt::hresult_error &failure) {
         releaseSettingsView();

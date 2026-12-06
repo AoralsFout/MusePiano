@@ -1,5 +1,6 @@
 #include "app.hpp"
 #include "control_ids.hpp"
+#include <dwmapi.h>
 #include <psapi.h>
 #include <iostream>
 #include <stdexcept>
@@ -62,6 +63,24 @@ static HWND waitWindow(const wchar_t *cls, DWORD pid) {
     }
     return nullptr;
 }
+static bool exposesSettings(HWND window) {
+    DWORD cloak = 0;
+    DwmGetWindowAttribute(window, DWMWA_CLOAKED, &cloak, sizeof(cloak));
+    return IsWindowVisible(window) && !(cloak & DWM_CLOAKED_APP);
+}
+struct IslandClose {
+    HWND host;
+    bool exposed = false, destroyed = false;
+};
+static LRESULT CALLBACK observeIslandClose(HWND window, UINT message, WPARAM wParam, LPARAM lParam,
+                                          UINT_PTR, DWORD_PTR data) {
+    if (message == WM_DESTROY) {
+        auto &close = *reinterpret_cast<IslandClose *>(data);
+        close.exposed = exposesSettings(close.host);
+        close.destroyed = true;
+    }
+    return DefSubclassProc(window, message, wParam, lParam);
+}
 template <typename Predicate>
 static bool waitUntil(Predicate ready) {
     for (int i = 0; i < 80; ++i) {
@@ -70,6 +89,11 @@ static bool waitUntil(Predicate ready) {
         Sleep(25);
     }
     return false;
+}
+static HWND waitSettings(DWORD pid) {
+    auto window = waitWindow(L"MusePiano.Settings", pid);
+    require(window && waitUntil([&] { return exposesSettings(window); }), "settings window becomes visible");
+    return window;
 }
 using Microsoft::WRL::ComPtr;
 class SettingsAutomation {
@@ -162,13 +186,42 @@ public:
     void chooseDirection(HWND window) const {
         auto combo = field(window, NoteSheenDirection);
         require(SUCCEEDED(combo->SetFocus()), "focus the inline direction menu");
+        RECT previous{};
+        require(waitUntil([&] {
+            RECT bounds{};
+            BOOL focused = FALSE, offscreen = TRUE;
+            if (FAILED(combo->get_CurrentHasKeyboardFocus(&focused)) || !focused ||
+                FAILED(combo->get_CurrentIsOffscreen(&offscreen)) || offscreen ||
+                FAILED(combo->get_CurrentBoundingRectangle(&bounds)) || bounds.bottom <= bounds.top)
+                return false;
+            const bool settled = EqualRect(&previous, &bounds);
+            previous = bounds;
+            return settled;
+        }), "direction selector has finished scrolling into view");
         auto expand = pattern<IUIAutomationExpandCollapsePattern>(combo.Get(), UIA_ExpandCollapsePatternId);
         require(SUCCEEDED(expand->Expand()), "open the direction menu");
-        auto vertical = find(combo.Get(), UIA_NamePropertyId, L"竖向");
-        BOOL selected = FALSE;
-        require(SUCCEEDED(pattern<IUIAutomationSelectionItemPattern>(vertical.Get(), UIA_SelectionItemPatternId)
-                              ->get_CurrentIsSelected(&selected)) && selected, "rainbow vertical default");
-        select(find(combo.Get(), UIA_NamePropertyId, L"横向").Get());
+        auto selection = pattern<IUIAutomationSelectionPattern>(combo.Get(), UIA_SelectionPatternId);
+        auto selectedDirection = [&](std::wstring_view expected) {
+            ComPtr<IUIAutomationElementArray> items;
+            ComPtr<IUIAutomationElement> item;
+            if (FAILED(selection->GetCurrentSelection(&items)) || !items ||
+                FAILED(items->GetElement(0, &item)) || !item)
+                return false;
+            BSTR name = nullptr;
+            bool matches = SUCCEEDED(item->get_CurrentName(&name)) && name && name == expected;
+            SysFreeString(name);
+            return matches;
+        };
+        require(waitUntil([&] { return selectedDirection(L"竖向"); }), "rainbow vertical default");
+        GUITHREADINFO focus{sizeof(focus)};
+        require(GetGUIThreadInfo(GetWindowThreadProcessId(window, nullptr), &focus) && focus.hwndFocus &&
+                    (IsChild(window, focus.hwndFocus) || GetAncestor(focus.hwndFocus, GA_ROOTOWNER) == window),
+                "locate the focused direction menu");
+        require(PostMessageW(focus.hwndFocus, WM_KEYDOWN, VK_UP, 0x01480001) &&
+                    PostMessageW(focus.hwndFocus, WM_KEYUP, VK_UP, 0xC1480001) &&
+                    PostMessageW(focus.hwndFocus, WM_KEYDOWN, VK_RETURN, 0x001C0001) &&
+                    PostMessageW(focus.hwndFocus, WM_KEYUP, VK_RETURN, 0xC01C0001), "choose the preceding direction");
+        require(waitUntil([&] { return selectedDirection(L"横向"); }), "horizontal direction selected");
         expand->Collapse();
     }
     void toggle(const ComPtr<IUIAutomationElement> &element) const {
@@ -449,6 +502,14 @@ static void interactionChecks(const std::filesystem::path &file) {
         RoUninitialize();
         throw std::runtime_error("open WinUI settings");
     }
+    bool exposedAtReturn = exposesSettings(app.settings);
+    IslandClose closeObservation{app.settings};
+    require(app.openSettings(openError) && app.settings == closeObservation.host && !exposesSettings(app.settings),
+            "opening settings again does not reveal a pending window early");
+    auto islandHost = GetWindow(app.settings, GW_CHILD);
+    require(islandHost && SetWindowSubclass(islandHost, observeIslandClose, 1,
+                                           reinterpret_cast<DWORD_PTR>(&closeObservation)),
+            "observe settings island destruction");
     auto pump = [] {
         MSG message{};
         while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
@@ -458,7 +519,10 @@ static void interactionChecks(const std::filesystem::path &file) {
             DispatchMessageW(&message);
         }
     };
-    pump();
+    require(waitUntil([&] {
+        pump();
+        return exposesSettings(app.settings);
+    }), "settings eventually becomes visible");
     focusSettings(SettingsFocus::Preview);
     pump();
     packet(0x20, true);
@@ -483,6 +547,15 @@ static void interactionChecks(const std::filesystem::path &file) {
     packet(0x20, true);
     require(RenderProbe::held(app.renderer, 0x20), "fresh press after recording previews normally");
     app.closeSettings();
+    require(closeObservation.destroyed, "settings closes its island");
+    std::cout << "settings exposed before render dispatch: " << exposedAtReturn
+              << ", exposed while destroying island: " << closeObservation.exposed << '\n';
+    require(!exposedAtReturn && !closeObservation.exposed, "settings keeps the host hidden during island startup and teardown");
+    require(app.openSettings(openError) && !exposesSettings(app.settings), "reopen starts hidden again");
+    HWND pending = app.settings;
+    app.closeSettings();
+    pump();
+    require(!app.settings && !IsWindow(pending), "closing before the first frame cancels the pending show");
     packet(0x33, true);
     packet(0x20, true);
     packet(0x20, true);
@@ -607,8 +680,7 @@ int wmain(int argc, wchar_t **argv) {
         automation.press(openTray(), ShowHide);
         require(waitUntil([&] { return IsWindowVisible(overlay); }), "WinUI tray menu shows overlay");
         automation.press(openTray(), OpenSettings);
-        HWND settings = waitWindow(L"MusePiano.Settings", process.dwProcessId);
-        require(settings != nullptr, "settings window");
+        HWND settings = waitSettings(process.dwProcessId);
         RECT initial{}, preview{}, restored{};
         GetWindowRect(overlay, &initial);
         auto dpi = GetDpiForWindow(settings);
@@ -648,7 +720,7 @@ int wmain(int argc, wchar_t **argv) {
         GetWindowRect(overlay, &restored);
         require(EqualRect(&initial, &restored) && !std::filesystem::exists(file), "cancel rollback");
         SendMessageW(overlay, WM_COMMAND, OpenSettings, 0);
-        settings = waitWindow(L"MusePiano.Settings", process.dwProcessId);
+        settings = waitSettings(process.dwProcessId);
         automation.setText(automation.control(settings, Name), L"测试方案");
         automation.page(settings, L"布局与窗口");
         checkSettingsWidth(automation, settings);
@@ -675,7 +747,7 @@ int wmain(int argc, wchar_t **argv) {
                 "WinUI tray preset persistence");
         SendMessageW(overlay, WM_COMMAND, ProfileMenu + static_cast<unsigned>(Preset::Rainbow), 0);
         SendMessageW(overlay, WM_COMMAND, OpenSettings, 0);
-        settings = waitWindow(L"MusePiano.Settings", process.dwProcessId);
+        settings = waitSettings(process.dwProcessId);
         automation.searchFor(settings, L"显示文字");
         auto dLabel = automation.control(settings, L"key-label-32");
         auto fLabel = automation.control(settings, L"key-label-33");
