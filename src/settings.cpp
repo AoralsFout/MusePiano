@@ -828,17 +828,40 @@ ux::ListViewItem keyRow(const Key &key) {
     auto name = keyName(key.scan);
     ux::ListViewItem item;
     item.Tag(box_value(key.scan));
+    item.Style(style(L"ListViewItemExpanded"));
     item.HorizontalContentAlignment(xaml::HorizontalAlignment::Stretch);
     item.ContentTransitions(xaml::Media::Animation::TransitionCollection());
     AutomationProperties::SetName(item, hstring{name});
     AutomationProperties::SetAutomationId(item, L"key-" + winrt::to_hstring(key.scan));
     ux::Grid row;
     row.ColumnSpacing(12);
-    column(row, 96, Pixel);
+    column(row, 124, Pixel);
     column(row, 1, Star);
-    auto physicalKey = label(name);
+    auto grip = icon(L"\u283F");
+    grip.FontFamily(xaml::Media::FontFamily(L"Segoe UI Symbol"));
+    grip.Foreground(brush(L"TextFillColorSecondaryBrush"));
+    grip.Width(20);
+    grip.VerticalAlignment(xaml::VerticalAlignment::Center);
+    ux::ToolTipService::SetToolTip(grip, box_value(hstring{L"拖动调整顺序"}));
+    auto physicalKey = label(name, L"BodyStrongTextBlockStyle");
+    physicalKey.HorizontalAlignment(xaml::HorizontalAlignment::Center);
     physicalKey.VerticalAlignment(xaml::VerticalAlignment::Center);
-    place(row, physicalKey, 0, 0);
+    physicalKey.TextWrapping(xaml::TextWrapping::NoWrap);
+    physicalKey.TextTrimming(xaml::TextTrimming::CharacterEllipsis);
+    auto keycap = card(physicalKey, false);
+    keycap.Background(brush(L"ControlFillColorDefaultBrush"));
+    keycap.BorderBrush(brush(L"ControlStrokeColorDefaultBrush"));
+    keycap.BorderThickness({1, 1, 1, 3});
+    keycap.CornerRadius({6, 6, 6, 6});
+    keycap.Padding({8, 2, 8, 2});
+    keycap.MinWidth(36);
+    keycap.MaxWidth(96);
+    keycap.MinHeight(32);
+    keycap.VerticalAlignment(xaml::VerticalAlignment::Center);
+    ux::ToolTipService::SetToolTip(keycap, box_value(hstring{name}));
+    auto handle = stack(8, true);
+    children(handle, {grip, keycap});
+    place(row, handle, 0, 0);
     ux::TextBox editor;
     editor.Width(216);
     editor.HorizontalAlignment(xaml::HorizontalAlignment::Left);
@@ -874,7 +897,13 @@ void bindingsPage() {
     auto keys = list(KeyList, L"按键顺序");
     keys.MinHeight(84);
     keys.MaxHeight(232);
-    keys.ItemContainerTransitions(xaml::Media::Animation::TransitionCollection());
+    // 展开式项模板通过这两个主题资源绘制拖动过程中未被抓起的轨道。
+    auto resources = keys.Resources();
+    resources.Insert(box_value(hstring{L"ListViewItemReorderTargetThemeOpacity"}), box_value(1.0));
+    resources.Insert(box_value(hstring{L"ListViewItemReorderTargetThemeScale"}), box_value(1.0));
+    xaml::Media::Animation::TransitionCollection transitions;
+    transitions.Append(xaml::Media::Animation::ReorderThemeTransition());
+    keys.ItemContainerTransitions(transitions);
     keys.CanDragItems(true);
     keys.CanReorderItems(true);
     keys.AllowDrop(true);
@@ -893,7 +922,7 @@ void bindingsPage() {
     auto actions = stack(8, true);
     actions.HorizontalAlignment(xaml::HorizontalAlignment::Right);
     children(actions, {button(Up, L"上移"), button(Down, L"下移"), button(Remove, L"移除按键")});
-    children(order, {secondary(L"拖动按键调整顺序，或使用上移和下移。按键旁可编辑显示文字。"), keys, actions});
+    children(order, {secondary(L"拖动键帽左侧的手柄调整顺序，或使用上移和下移。"), keys, actions});
     children(tracks, {card(order)});
 }
 void createPages() {
