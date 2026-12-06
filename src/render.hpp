@@ -19,7 +19,12 @@ class Renderer {
     Microsoft::WRL::ComPtr<ID2D1Factory> factory;
     Microsoft::WRL::ComPtr<ID2D1DCRenderTarget> target;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> brush;
-    Microsoft::WRL::ComPtr<ID2D1LinearGradientBrush> sheenBrush;
+    Microsoft::WRL::ComPtr<ID2D1BitmapBrush> sheenBrush;
+    struct HeadBrush {
+        unsigned rgba{};
+        Microsoft::WRL::ComPtr<ID2D1LinearGradientBrush> brush;
+    };
+    std::map<unsigned, HeadBrush> headBrushes;
     Microsoft::WRL::ComPtr<IDWriteFactory> writer;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> textFormat;
     std::map<Str, Microsoft::WRL::ComPtr<IDWriteTextLayout>> labels;
@@ -32,6 +37,7 @@ class Renderer {
     std::deque<Stroke> strokes;
     std::vector<float> levels;
     bool surface(int w, int h);
+    bool prepareSheen();
     void releaseSurface();
 
   public:

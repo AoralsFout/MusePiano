@@ -68,6 +68,8 @@ void empty(int id, bool combo = false) {
     SendMessageW(control(id), combo ? CB_RESETCONTENT : LB_RESETCONTENT, 0, 0);
 }
 Str format(Field f, double x) {
+    if (specs[f].kind == Direction)
+        return x == 0 ? L"横向" : L"竖向";
     if (specs[f].kind == Color) {
         wchar_t buf[12];
         swprintf_s(buf, L"#%08X", unsigned(x));
@@ -140,7 +142,7 @@ void layout() {
     move(ValueTitle, x, h - 187, inner, 21);
     move(Value, x, h - 161, inner - 130, 27);
     move(ToggleValue, x, h - 161, inner - 130, 27);
-    move(Rate, x, h - 161, inner - 130, 90);
+    move(Choice, x, h - 161, inner - 130, 90);
     move(Pick, right - 122, h - 162, 122, 28);
     move(Inherit, right - 122, h - 130, 122, 26);
     move(Hint, x, h - 127, inner - 128, 43);
@@ -218,14 +220,20 @@ void editor() {
     double v = value(ui.field);
     show(ValueTitle, visible);
     show(Value, visible && (s.kind == Number || s.kind == Color));
-    show(Rate, visible && s.kind == FrameRate);
+    show(Choice, visible && (s.kind == FrameRate || s.kind == Direction));
     show(ToggleValue, visible && s.kind == Toggle);
     show(Pick, visible && s.kind == Color);
     show(Inherit, visible && overrideKey());
     enable(Inherit, overrideKey() && overrideKey()->overrides.contains(ui.field));
     caption(ValueTitle, s.label);
     caption(Value, format(ui.field, v));
-    choose(Rate, v == 120 ? 1 : 0, true);
+    if (s.kind == FrameRate || s.kind == Direction) {
+        empty(Choice, true);
+        bool fps = s.kind == FrameRate;
+        item(Choice, fps ? L"60 FPS" : L"横向", true);
+        item(Choice, fps ? L"120 FPS" : L"竖向", true);
+        choose(Choice, v == (fps ? 120 : 1) ? 1 : 0, true);
+    }
     SendMessageW(control(ToggleValue), BM_SETCHECK, v ? BST_CHECKED : BST_UNCHECKED, 0);
     if (!visible)
         hint(L"拖动调整顺序，或使用上移、下移。");
@@ -364,9 +372,7 @@ void createControls() {
     make(Fields, L"LISTBOX", L"", LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | WS_VSCROLL);
     make(ValueTitle, L"STATIC", L"");
     make(Value, L"EDIT", L"", ES_AUTOHSCROLL);
-    make(Rate, L"COMBOBOX", L"", CBS_DROPDOWNLIST);
-    item(Rate, L"60 FPS", true);
-    item(Rate, L"120 FPS", true);
+    make(Choice, L"COMBOBOX", L"", CBS_DROPDOWNLIST);
     make(ToggleValue, L"BUTTON", L"启用", BS_AUTOCHECKBOX);
     make(Pick, L"BUTTON", L"选择颜色…");
     make(Inherit, L"BUTTON", L"恢复此项继承");
@@ -450,8 +456,10 @@ void command(int id, int event) {
         changed(ui.field, SendMessageW(control(id), BM_GETCHECK, 0, 0) == BST_CHECKED);
         return;
     }
-    if (id == Rate && event == CBN_SELCHANGE) {
-        changed(Fps, selection(Rate, true) == 0 ? 60 : 120);
+    if (id == Choice && event == CBN_SELCHANGE) {
+        int index = selection(Choice, true);
+        if (index >= 0)
+            changed(ui.field, ui.field == Fps ? (index == 0 ? 60 : 120) : index);
         return;
     }
     if (id == Source && event == CBN_SELCHANGE) {
@@ -556,7 +564,7 @@ void command(int id, int event) {
         break;
     case Defaults: {
         auto name = app.draft.name;
-        app.draft = preset(app.selected == 1);
+        app.draft = preset(app.selected < builtinCount ? static_cast<Preset>(app.selected) : Preset::Simple);
         app.draft.name = name;
         app.editScan = 0x138;
         app.pendingDelete = false;
@@ -586,7 +594,7 @@ void App::recorded(unsigned scan) {
             return;
         }
         for (size_t i = 0; i < saved.profiles.size(); ++i)
-            if ((i != selected || i < 2 || copy) && conflict(saved.profiles[i])) {
+            if ((i != selected || i < builtinCount || copy) && conflict(saved.profiles[i])) {
                 hint(L"此键已用于「" + saved.profiles[i].name + L"」。");
                 return;
             }
@@ -622,7 +630,7 @@ void App::refreshSettings() {
         item(Profiles, p.name, true);
     choose(Profiles, selected, true);
     caption(Name, draft.name);
-    enable(Delete, selected >= 2 && !copy);
+    enable(Delete, selected >= builtinCount && !copy);
     caption(Delete, pendingDelete ? L"撤销删除" : L"删除方案");
     themeCaption();
     page();

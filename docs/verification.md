@@ -1,6 +1,6 @@
 # Windows x64 验证记录
 
-测试日期为 2026-12-06。使用 Intel Core i7-11800H，Windows 内核版本 10.0.29708，MSVC 19.51 x64 Release 和 Windows SDK 10.0.26100.0。测试通过私有 Windows 桌面启动真实 EXE，配置写在独立临时目录。
+以下为 1.0.0 的测试数据，测试日期为 2026-12-06。使用 Intel Core i7-11800H，Windows 内核版本 10.0.29708，MSVC 19.51 x64 Release 和 Windows SDK 10.0.26100.0。测试通过私有 Windows 桌面启动真实 EXE，配置写在独立临时目录。
 
 | 检查 | 本次结果 |
 | --- | --- |

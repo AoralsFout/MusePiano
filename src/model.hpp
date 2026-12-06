@@ -12,7 +12,9 @@
 namespace piano {
 using Str = std::wstring;
 enum Group { Layout, Keys, Notes, Surface, Junction, Spectrum, Strike };
-enum Kind { Number, Toggle, Color, FrameRate };
+enum Kind { Number, Toggle, Color, FrameRate, Direction };
+enum class Preset : unsigned { Simple, Soft, Rainbow, Count };
+constexpr unsigned builtinCount = static_cast<unsigned>(Preset::Count);
 enum Field {
     X,
     Y,
@@ -67,6 +69,14 @@ enum Field {
     WaveColor,
     WaveRange,
     StrikeLife,
+    KeySheenDirection,
+    NoteSheenDirection,
+    SheenSpacing,
+    NoteHalo,
+    HaloRadius,
+    HaloColor,
+    HeadLight,
+    HeadColor,
     FieldCount
 };
 struct Spec {
@@ -96,7 +106,7 @@ struct Store {
     unsigned active = 0, edit = 0x138;
     bool operator==(const Store &) const = default;
 };
-Profile preset(bool soft);
+Profile preset(Preset style);
 Store defaults();
 bool accepts(Field f, double v);
 bool localStyle(Field f);

@@ -17,6 +17,7 @@ struct RenderProbe {
         return it != r.lanes.end() && it->second.down;
     }
     static BYTE alpha(Renderer &r, int x, int y) { return r.pixels[(size_t(y) * r.width + x) * 4 + 3]; }
+    static BYTE red(Renderer &r, int x, int y) { return r.pixels[(size_t(y) * r.width + x) * 4 + 2]; }
     static void snapshot(Renderer &r, const wchar_t *name) {
         wchar_t path[MAX_PATH]{};
         if (!GetEnvironmentVariableW(L"MUSEPIANO_CAPTURE_DIR", path, MAX_PATH))
@@ -64,6 +65,67 @@ static unsigned long long ticks(HANDLE proc) {
     };
     return value(k) + value(u);
 }
+static void waveChecks(HWND h, Audio &audio) {
+    Renderer r;
+    auto p = preset(Preset::Simple);
+    auto &v = p.values;
+    v[NoteBg] = 0x080808FF;
+    v[NoteRadius] = v[NoteLine] = 0;
+    v[NoteSheen] = 1;
+    v[SheenPower] = 100;
+    v[Period] = 1;
+    r.input(p, 0x20, true, 0);
+    auto crests = [&](int x, int y, int dx, int dy, int n) {
+        int peaks = 0;
+        bool lit = false;
+        for (int i = 0; i < n; ++i) {
+            bool next = RenderProbe::red(r, x + i * dx, y + i * dy) > 115;
+            if (next && !lit)
+                ++peaks;
+            lit = next;
+        }
+        return peaks;
+    };
+    r.draw(h, p, audio, false, 1);
+    require(crests(150, 30, 0, 1, 145) >= 4, "vertical repeating wave crests");
+    BYTE samples[32];
+    for (int i = 0; i < 32; ++i)
+        samples[i] = RenderProbe::red(r, 150, 60 + i);
+    r.draw(h, p, audio, false, 1.5);
+    int shift = 0;
+    for (int i = 0; i < 32; ++i)
+        shift += std::abs(int(samples[i]) - RenderProbe::red(r, 150, 60 + i));
+    require(shift > 1000, "animated phase shift");
+    v[NoteSheenDirection] = 0;
+    v[SheenSpacing] = 11;
+    r.draw(h, p, audio, false, 1.5);
+    require(crests(134, 90, 1, 0, 32) >= 2, "horizontal repeating wave crests");
+    r.clear();
+    v[NoteSheen] = 0;
+    v[NoteHalo] = v[HeadLight] = 1;
+    v[HaloRadius] = 10;
+    v[HeadColor] = v[HaloColor] = 0xFFFFFFFF;
+    r.input(p, 0x20, true, 2);
+    r.input(p, 0x20, false, 2.4);
+    r.draw(h, p, audio, false, 2.6);
+    // 480×260 时接缝位于 207，释放后的头尾分别位于 75、163。
+    require(RenderProbe::alpha(r, 129, 115) > 0 && RenderProbe::red(r, 150, 77) > 170 &&
+                RenderProbe::red(r, 150, 115) < 120,
+            "detached note halo and leading highlight");
+    v[Reverse] = 1;
+    r.draw(h, p, audio, false, 2.6);
+    require(RenderProbe::red(r, 150, 182) > 170 && RenderProbe::red(r, 150, 144) < 120,
+            "mirrored leading highlight");
+    v[NoteHalo] = v[HeadLight] = 0;
+    r.draw(h, p, audio, false, 2.6);
+    require(!RenderProbe::alpha(r, 129, 144) && RenderProbe::red(r, 150, 176) < 30, "disabled lights");
+    p = preset(Preset::Rainbow);
+    r.clear();
+    for (size_t i = 0; i < p.keys.size(); ++i)
+        r.input(p, p.keys[i].scan, true, 3. + .12 * i);
+    r.draw(h, p, audio, false, 3.85);
+    RenderProbe::snapshot(r, L"rainbow.bmp");
+}
 static void renderChecks() {
     WNDCLASSW wc{};
     wc.lpszClassName = L"MusePiano.RenderCheck";
@@ -74,8 +136,9 @@ static void renderChecks() {
                              260, nullptr, nullptr, wc.hInstance, nullptr);
     require(h != nullptr, "render window");
     Audio audio;
+    waveChecks(h, audio);
     Renderer renderer;
-    auto p = preset(false);
+    auto p = preset(Preset::Simple);
     require(!renderer.draw(h, p, audio, false, 1) && renderer.painted, "static layered surface");
     require(RenderProbe::alpha(renderer, 0, 0) == 0 && RenderProbe::alpha(renderer, 150, 235) > 100,
             "transparent desktop and visible keycaps");
@@ -93,7 +156,7 @@ static void renderChecks() {
     renderer.input(p, 0x21, false, 20.2);
     require(renderer.draw(h, p, audio, false, 20.3), "released tails");
     require(!renderer.draw(h, p, audio, false, 30), "retired tails");
-    p = preset(true);
+    p = preset(Preset::Soft);
     for (Field f : {Bars, Flame, Burst, Glow, Wave, KeyBreath, KeySheen})
         p.values[f] = 1;
     for (auto &k : p.keys)
@@ -239,7 +302,8 @@ static void interactionChecks(const std::filesystem::path &file) {
     SendMessageW(app.bar, WM_COMMAND, QuickSave, 0);
     Store saved;
     Str err;
-    require(readStore(saved, file, err) && saved.active == 2 && saved.profiles[2].values[Width] > 480,
+    require(readStore(saved, file, err) && saved.active == builtinCount &&
+                saved.profiles[builtinCount].values[Width] > 480,
             "save layout as custom preset");
     DestroyWindow(app.overlay);
     app.overlay = nullptr;
@@ -311,8 +375,9 @@ int wmain(int argc, wchar_t **argv) {
         press(settings, GetDlgCtrlID(save));
         Store loaded;
         Str err;
-        require(readStore(loaded, file, err) && loaded.active == 2 &&
-                    loaded.profiles[2].name == L"测试方案" && loaded.profiles[2].values[Width] == 604,
+        require(readStore(loaded, file, err) && loaded.active == builtinCount &&
+                    loaded.profiles[builtinCount].name == L"测试方案" &&
+                    loaded.profiles[builtinCount].values[Width] == 604,
                 "saved profile");
         setText(settings, Value, L"740");
         SendMessageW(settings, WM_CLOSE, 0, 0);
@@ -320,6 +385,31 @@ int wmain(int argc, wchar_t **argv) {
         require(EqualRect(&preview, &restored), "rollback to latest save");
         SendMessageW(overlay, WM_COMMAND, ProfileMenu + 1, 0);
         require(readStore(loaded, file, err) && loaded.active == 1, "tray preset persistence");
+        SendMessageW(overlay, WM_COMMAND, ProfileMenu + static_cast<unsigned>(Preset::Rainbow), 0);
+        SendMessageW(overlay, WM_COMMAND, OpenSettings, 0);
+        settings = waitWindow(L"MusePiano.Settings", process.dwProcessId);
+        auto selectNamed = [&](int list, const wchar_t *label) {
+            int index = int(SendMessageW(GetDlgItem(settings, list), LB_FINDSTRING, WPARAM(-1), LPARAM(label)));
+            require(index >= 0, "named settings row");
+            selectList(settings, list, index);
+        };
+        selectNamed(Pages, L"表面动画");
+        selectNamed(Fields, L"音符流光方向");
+        HWND direction = GetDlgItem(settings, Choice);
+        require(IsWindowVisible(direction) && SendMessageW(direction, CB_GETCURSEL, 0, 0) == 1,
+                "rainbow vertical default");
+        SendMessageW(direction, CB_SETCURSEL, 0, 0);
+        SendMessageW(settings, WM_COMMAND, MAKEWPARAM(Choice, CBN_SELCHANGE), LPARAM(direction));
+        selectNamed(Pages, L"音符样式");
+        selectNamed(Fields, L"音符头部亮光");
+        SendMessageW(GetDlgItem(settings, ToggleValue), BM_CLICK, 0, 0);
+        press(settings, Save);
+        require(readStore(loaded, file, err) && loaded.active >= builtinCount &&
+                    loaded.profiles[loaded.active].values[NoteSheenDirection] == 0 &&
+                    loaded.profiles[loaded.active].values[HeadLight] == 0 &&
+                    loaded.profiles[loaded.active].values[NoteHalo] == 1,
+                "independent lights and saved wave direction");
+        SendMessageW(settings, WM_CLOSE, 0, 0);
         SendMessageW(overlay, WM_COMMAND, Exit, 0);
         require(WaitForSingleObject(process.hProcess, 4000) == WAIT_OBJECT_0, "clean exit");
         std::cout

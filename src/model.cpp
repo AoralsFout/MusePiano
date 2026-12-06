@@ -62,7 +62,15 @@ const std::array<Spec, FieldCount> specs = {{N("横坐标", Layout, 100, -100000
                                              B("按下波浪", Strike),
                                              C("波浪颜色", Strike, 0x92BFE6B0),
                                              N("波浪半径", Strike, 48, 4, 180),
-                                             N("按下特效寿命（秒）", Strike, .45, .1, 2)}};
+                                             N("按下特效寿命（秒）", Strike, .45, .1, 2),
+                                             {L"键帽流光方向", Surface, Direction, 0, 0, 1},
+                                             {L"音符流光方向", Surface, Direction, 1, 0, 1},
+                                             N("流光波峰间距", Surface, 32, 8, 160),
+                                             B("音符外发光", Notes),
+                                             N("外发光半径", Notes, 9, 1, 32),
+                                             C("外发光颜色", Notes, 0x87C9FF99),
+                                             B("音符头部亮光", Notes),
+                                             C("头部亮光颜色", Notes, 0xF5FCFFEF)}};
 #undef B
 #undef C
 #undef N
@@ -124,19 +132,40 @@ void theme(Profile &p, unsigned rgb) {
             if (specs[f].kind == Color)
                 paint(f, v);
 }
-Profile preset(bool soft) {
+Profile preset(Preset style) {
     Profile p;
-    p.name = soft ? L"柔光" : L"简约";
+    p.name = L"简约";
     for (int i = 0; i < FieldCount; ++i)
         p.values[i] = specs[i].initial;
     p.keys = {{0x20, L"D", {}}, {0x21, L"F", {}}, {0x24, L"J", {}}, {0x25, L"K", {}}};
-    if (soft) {
+    if (style == Preset::Soft) {
+        p.name = L"柔光";
         theme(p, 0x65BEAF);
         p.values[NoteSheen] = p.values[Glow] = p.values[Burst] = 1;
+        p.values[NoteSheenDirection] = 0;
+    } else if (style == Preset::Rainbow) {
+        p.name = L"彩虹";
+        p.values[NoteSheen] = p.values[NoteHalo] = p.values[HeadLight] = 1;
+        p.values[SheenPower] = 42;
+        p.values[Period] = 1.8;
+        constexpr unsigned body[] = {0xFA667B, 0xFFBC51, 0x49CEAA, 0x957BF3};
+        constexpr unsigned light[] = {0xFFAF81, 0xFAFCA1, 0x9FECFF, 0xE5B6FF};
+        for (size_t i = 0; i < p.keys.size(); ++i) {
+            auto &colors = p.keys[i].overrides;
+            colors[KeyBg] = (shade(body[i], .30, .015) << 8) | 0xE0;
+            colors[KeyEdge] = (body[i] << 8) | 0xAF;
+            colors[ActiveBg] = (body[i] << 8) | 0xFF;
+            colors[NoteBg] = (body[i] << 8) | 0xD6;
+            colors[NoteEdge] = (light[i] << 8) | 0xAA;
+            colors[ActiveEdge] = colors[HeadColor] = (light[i] << 8) | 0xFF;
+            colors[HaloColor] = (body[i] << 8) | 0xB0;
+        }
     }
     return p;
 }
-Store defaults() { return {{preset(false), preset(true)}, 0, 0x138}; }
+Store defaults() {
+    return {{preset(Preset::Simple), preset(Preset::Soft), preset(Preset::Rainbow)}, 0, 0x138};
+}
 Str keyName(unsigned scan) {
     wchar_t buf[80]{};
     if (GetKeyNameTextW(LONG((scan & 255) << 16 | (scan & 256) << 16), buf, 80))
@@ -179,10 +208,10 @@ bool writeStore(const Store &s, const std::filesystem::path &path, Str &error) {
         tmp += L".tmp";
         std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
         out.exceptions(std::ios::failbit | std::ios::badbit);
-        out << "MusePiano 1\n"
-            << s.active << ' ' << s.edit << ' ' << s.profiles.size() - 2 << '\n'
+        out << "MusePiano 2\n"
+            << s.active << ' ' << s.edit << ' ' << s.profiles.size() - builtinCount << '\n'
             << std::setprecision(17);
-        for (size_t n = 2; n < s.profiles.size(); ++n) {
+        for (size_t n = builtinCount; n < s.profiles.size(); ++n) {
             const auto &p = s.profiles[n];
             out << std::quoted(utf8(p.name)) << ' ' << std::quoted(utf8(p.source)) << ' ' << p.themeRgb
                 << '\n';
@@ -219,9 +248,13 @@ bool readStore(Store &s, const std::filesystem::path &path, Str &error) {
         std::string magic;
         int version = 0, count = 0;
         in >> magic >> version >> next.active >> next.edit >> count;
-        if (magic != "MusePiano" || version != 1 || count < 0 || count > 256 ||
-            next.active >= unsigned(count + 2) || !next.edit || next.edit > 511)
+        unsigned storedBuiltins = version == 1 ? 2 : builtinCount;
+        int storedFields = version == 1 ? int(StrikeLife) + 1 : int(FieldCount);
+        if (magic != "MusePiano" || (version != 1 && version != 2) || count < 0 || count > 256 ||
+            next.active >= unsigned(count) + storedBuiltins || !next.edit || next.edit > 511)
             throw 0;
+        if (next.active >= storedBuiltins)
+            next.active += builtinCount - storedBuiltins;
         std::set<Str> names{L"简约", L"柔光"};
         while (count--) {
             Profile p;
@@ -233,7 +266,11 @@ bool readStore(Store &s, const std::filesystem::path &path, Str &error) {
                 throw 0;
             if (p.name.empty() || !names.insert(p.name).second)
                 throw 0;
-            for (int i = 0; i < FieldCount; ++i) {
+            for (int i = storedFields; i < FieldCount; ++i)
+                p.values[i] = specs[i].initial;
+            if (version == 1)
+                p.values[NoteSheenDirection] = 0;
+            for (int i = 0; i < storedFields; ++i) {
                 in >> p.values[i];
                 if (!accepts(Field(i), p.values[i]))
                     throw 0;
@@ -255,13 +292,20 @@ bool readStore(Store &s, const std::filesystem::path &path, Str &error) {
                     int f;
                     double v;
                     in >> f >> v;
-                    if (f < 0 || f >= FieldCount || !localStyle(Field(f)) || !accepts(Field(f), v))
+                    if (f < 0 || f >= storedFields || !localStyle(Field(f)) || !accepts(Field(f), v))
                         throw 0;
                     k.overrides[Field(f)] = v;
                 }
                 p.keys.push_back(std::move(k));
             }
             next.profiles.push_back(std::move(p));
+        }
+        // 旧版允许自建同名方案；保留用户名称，仅为内置方案消歧。
+        auto &rainbowName = next.profiles[static_cast<unsigned>(Preset::Rainbow)].name;
+        if (names.contains(rainbowName)) {
+            rainbowName = L"彩虹（内置）";
+            for (int i = 2; names.contains(rainbowName); ++i)
+                rainbowName = L"彩虹（内置 " + std::to_wstring(i) + L"）";
         }
         for (const auto &p : next.profiles)
             for (auto &k : p.keys)

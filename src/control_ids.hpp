@@ -12,7 +12,7 @@ enum Id {
     Fields,
     Value,
     ToggleValue,
-    Rate,
+    Choice,
     Pick,
     Inherit,
     Hint,

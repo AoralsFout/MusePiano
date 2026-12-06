@@ -35,9 +35,11 @@ void Renderer::clear() {
     strokes.clear();
     levels.clear();
     labels.clear();
+    headBrushes.clear();
 }
 void Renderer::releaseSurface() {
     sheenBrush.Reset();
+    headBrushes.clear();
     brush.Reset();
     target.Reset();
     if (original && dc)
@@ -118,6 +120,34 @@ static float randomUnit(unsigned seed) {
     seed ^= seed >> 16;
     return float(seed >> 8) / 16777216.f;
 }
+constexpr int waveTile = 64;
+bool Renderer::prepareSheen() {
+    if (sheenBrush)
+        return true;
+    // 一块可平铺的波纹遮罩供全部键帽和音符复用，动画帧只移动画刷。
+    static const auto tile = [] {
+        std::array<UINT32, waveTile * waveTile> data{};
+        constexpr float tau = 2 * std::numbers::pi_v<float>;
+        for (int y = 0; y < waveTile; ++y) {
+            float bend = .14f * std::cos(tau * (y + .5f) / waveTile);
+            for (int x = 0; x < waveTile; ++x) {
+                float crest = .5f + .5f * std::cos(tau * ((x + .5f) / waveTile - bend));
+                BYTE alpha = BYTE(std::round(255 * crest * crest * crest));
+                data[y * waveTile + x] = alpha * 0x01010101u;
+            }
+        }
+        return data;
+    }();
+    ComPtr<ID2D1Bitmap> bitmapTile;
+    auto props = D2D1::BitmapProperties(
+        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96, 96);
+    if (FAILED(target->CreateBitmap({waveTile, waveTile}, tile.data(), waveTile * sizeof(UINT32), props,
+                                    &bitmapTile)))
+        return false;
+    return SUCCEEDED(target->CreateBitmapBrush(
+        bitmapTile.Get(), D2D1::BitmapBrushProperties(D2D1_EXTEND_MODE_WRAP, D2D1_EXTEND_MODE_WRAP),
+        &sheenBrush));
+}
 bool Renderer::draw(HWND hwnd, const Profile &p, Audio &audio, bool editing, double now) {
     RECT r{};
     GetClientRect(hwnd, &r);
@@ -138,6 +168,8 @@ bool Renderer::draw(HWND hwnd, const Profile &p, Audio &audio, bool editing, dou
         pad = std::max(pad, 12.f);
     std::vector<float> slots;
     for (const auto &k : p.keys) {
+        if (p.get(NoteHalo, k))
+            pad = std::max(pad, float(p.get(HaloRadius, k)) + 1);
         float slot = float(std::max(p.get(KeyW, k), p.get(NoteW, k)));
         slots.push_back(slot);
         span += slot;
@@ -185,26 +217,46 @@ bool Renderer::draw(HWND hwnd, const Profile &p, Audio &audio, bool editing, dou
             c.a *= 1 - V(BreathPower) * .01f * pulse;
         return c;
     };
-    auto sheen = [&](float x, float top, float w, float bottom, float radius) {
-        // 三个渐变停靠点构成沿表面移动的细光带，几何裁切跟随圆角。
-        float at = x - w * .6f + phase * w * 1.6f;
-        if (!sheenBrush) {
-            D2D1_GRADIENT_STOP stops[] = {{0, {1, 1, 1, 0}}, {.5f, {1, 1, 1, 1}}, {1, {1, 1, 1, 0}}};
+    float seam = worldH - pad - maxH;
+    auto roundedSurface = [&](float x, float top, float w, float bottom, float radius) {
+        auto rect = D2D1::RectF(x, std::min(sy(top), sy(bottom)), x + w, std::max(sy(top), sy(bottom)));
+        float rad = std::min({radius, w * .5f, (bottom - top) * .5f});
+        return D2D1::RoundedRect(rect, rad, rad);
+    };
+    auto sheen = [&](float x, float top, float w, float bottom, float radius, Field direction) {
+        if (!prepareSheen())
+            return;
+        float spacing = V(SheenSpacing), step = spacing / waveTile;
+        float sign = reverse ? 1.f : -1.f;
+        // 纵向波峰从接缝连续出发，音符变长时不会拉伸波距。
+        auto transform =
+            v[direction] ? D2D1::Matrix3x2F(0, sign * step, w / waveTile, 0, x, sy(seam - phase * spacing))
+                         : D2D1::Matrix3x2F(step, 0, 0, sign * step, x + phase * spacing, sy(seam));
+        sheenBrush->SetTransform(transform);
+        sheenBrush->SetOpacity(V(SheenPower) * .01f);
+        target->FillRoundedRectangle(roundedSurface(x, top, w, bottom, radius), sheenBrush.Get());
+    };
+    auto headLight = [&](const Placement &q, float head, float tail, float radius, float depth) {
+        auto &cached = headBrushes[q.key->scan];
+        unsigned rgba = unsigned(p.get(HeadColor, *q.key));
+        if (!cached.brush || rgba != cached.rgba) {
+            cached.brush.Reset();
+            auto c = color(rgba);
+            D2D1_GRADIENT_STOP stops[] = {{0, c},
+                                          {.18f, {c.r, c.g, c.b, .75f * c.a}},
+                                          {.55f, {c.r, c.g, c.b, .20f * c.a}},
+                                          {1, {c.r, c.g, c.b, 0}}};
             ComPtr<ID2D1GradientStopCollection> colors;
-            if (FAILED(target->CreateGradientStopCollection(stops, 3, &colors)) ||
-                FAILED(target->CreateLinearGradientBrush(
-                    D2D1::LinearGradientBrushProperties({at, 0}, {at + w * .6f, 0}), colors.Get(),
-                    &sheenBrush)))
+            if (FAILED(target->CreateGradientStopCollection(stops, 4, &colors)) ||
+                FAILED(target->CreateLinearGradientBrush(D2D1::LinearGradientBrushProperties({0, 0}, {0, 1}),
+                                                         colors.Get(), &cached.brush)))
                 return;
+            cached.rgba = rgba;
         }
-        {
-            sheenBrush->SetStartPoint({at, 0});
-            sheenBrush->SetEndPoint({at + w * .6f, 0});
-            sheenBrush->SetOpacity(V(SheenPower) * .01f);
-            auto rect = D2D1::RectF(x, std::min(sy(top), sy(bottom)), x + w, std::max(sy(top), sy(bottom)));
-            float rad = std::min({radius, w * .5f, (bottom - top) * .5f});
-            target->FillRoundedRectangle(D2D1::RoundedRect(rect, rad, rad), sheenBrush.Get());
-        }
+        cached.brush->SetStartPoint({q.x, sy(head)});
+        cached.brush->SetEndPoint({q.x, sy(head + depth)});
+        target->FillRoundedRectangle(roundedSurface(q.x - q.note / 2, head, q.note, tail, radius),
+                                     cached.brush.Get());
     };
     std::vector<Placement> placed;
     float cursor = left;
@@ -219,10 +271,9 @@ bool Renderer::draw(HWND hwnd, const Profile &p, Audio &audio, bool editing, dou
         animate |= now - state.changed < ms / 1000.;
         cursor += slots[i] + V(Gap);
     }
-    float seam = worldH - pad - maxH;
     std::erase_if(strokes, [&](const Stroke &s) {
         return s.end >= 0 &&
-               now - s.end > std::max({double((seam + 10) / V(Speed)), v[StrikeLife], v[FlameLife]});
+               now - s.end > std::max({double((seam + pad + 1) / V(Speed)), v[StrikeLife], v[FlameLife]});
     });
     for (auto &q : placed) {
         const auto &k = *q.key;
@@ -233,16 +284,30 @@ bool Renderer::draw(HWND hwnd, const Profile &p, Audio &audio, bool editing, dou
             float age = float(now - s.start), released = s.end < 0 ? 0.f : float(now - s.end);
             float tail = q.seam - released * V(Speed),
                   head = q.seam - std::max(age * V(Speed), released * V(Speed) + 3);
-            if (tail > 0) {
-                head = std::max(-12.f, head);
-                block(q.x - q.note / 2, head, q.note, tail, get(NoteRadius),
+            float halo = get(NoteHalo) ? get(HaloRadius) : 0.f;
+            float depth = std::clamp(q.note * .48f, 5.f, 24.f);
+            float clip = -std::max({12.f, get(NoteRadius) + halo, depth});
+            if (tail + halo > 0) {
+                float visibleHead = std::max(clip, head);
+                if (halo > 0) {
+                    // 同心圆角轮廓由内向外衰减，松开后跟随整段音符移动。
+                    for (int ring = 6; ring >= 1; --ring) {
+                        float spread = halo * ring / 6;
+                        block(q.x - q.note / 2 - spread, visibleHead - spread, q.note + 2 * spread,
+                              tail + spread, get(NoteRadius) + spread,
+                              color(p.get(HaloColor, k), (7 - ring) * .036f), {}, 0);
+                    }
+                }
+                block(q.x - q.note / 2, visibleHead, q.note, tail, get(NoteRadius),
                       surfaceColor(color(p.get(NoteBg, k)), v[NoteBreath] != 0), color(p.get(NoteEdge, k)),
                       get(NoteLine));
                 if (v[NoteSheen])
-                    sheen(q.x - q.note / 2, head, q.note, tail, get(NoteRadius));
+                    sheen(q.x - q.note / 2, visibleHead, q.note, tail, get(NoteRadius), NoteSheenDirection);
+                if (get(HeadLight) && head + depth > 0)
+                    headLight(q, head, tail, get(NoteRadius), depth);
             }
             bool held = s.end < 0;
-            animate |= !held || head > -12 || v[Flame] || v[Glow] || v[NoteSheen] || v[NoteBreath] ||
+            animate |= !held || head > clip || v[Flame] || v[Glow] || v[NoteSheen] || v[NoteBreath] ||
                        age < V(StrikeLife);
             if (v[Flame] && (held || released < V(FlameLife))) {
                 int count = int(v[FlameCount]);
@@ -304,7 +369,7 @@ bool Renderer::draw(HWND hwnd, const Profile &p, Audio &audio, bool editing, dou
               surfaceColor(blend(KeyBg, ActiveBg), v[KeyBreath] != 0), blend(KeyEdge, ActiveEdge),
               get(KeyLine));
         if (v[KeySheen])
-            sheen(q.x - q.w / 2, seam, q.w, seam + q.h, get(KeyRadius));
+            sheen(q.x - q.w / 2, seam, q.w, seam + q.h, get(KeyRadius), KeySheenDirection);
         if (!k.label.empty()) {
             auto &layout = labels[k.label];
             if (!layout)

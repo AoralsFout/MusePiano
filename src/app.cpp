@@ -42,11 +42,11 @@ bool App::dirty() const {
 bool App::save() {
     Store next = saved;
     unsigned id = selected;
-    if (pendingDelete && id >= 2) {
+    if (pendingDelete && id >= builtinCount) {
         next.profiles.erase(next.profiles.begin() + id);
         id = 0;
-    } else if (copy || (id < 2 && draft != saved.profiles[id])) {
-        if (next.profiles.size() >= 258) {
+    } else if (copy || (id < builtinCount && draft != saved.profiles[id])) {
+        if (next.profiles.size() >= builtinCount + 256) {
             notify(L"自定义方案已达 256 个，请先删除不再使用的方案。");
             return false;
         }
@@ -55,7 +55,7 @@ bool App::save() {
             item.name = unique(item.name + L" 副本");
         id = unsigned(next.profiles.size());
         next.profiles.push_back(std::move(item));
-    } else if (id >= 2)
+    } else if (id >= builtinCount)
         next.profiles[id] = draft;
     std::set<Str> names;
     for (auto &p : next.profiles) {
