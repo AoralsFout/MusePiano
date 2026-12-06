@@ -9,12 +9,7 @@ enum Id {
     Pages,
     Heading,
     Scope,
-    Fields,
-    Value,
-    ToggleValue,
-    Choice,
-    Pick,
-    Inherit,
+    NoteScope,
     Hint,
     KeyList,
     Add,
@@ -22,7 +17,6 @@ enum Id {
     Up,
     Down,
     Label,
-    LabelTitle,
     Bind,
     Source,
     ThemePick,
@@ -32,9 +26,7 @@ enum Id {
     Defaults,
     Close,
     Status,
-    ValueTitle,
-    ProfileTitle,
-    NameTitle,
+    Search,
     ControlCount
 };
 }

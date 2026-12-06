@@ -62,6 +62,15 @@ static HWND waitWindow(const wchar_t *cls, DWORD pid) {
     }
     return nullptr;
 }
+template <typename Predicate>
+static bool waitUntil(Predicate ready) {
+    for (int i = 0; i < 80; ++i) {
+        if (ready())
+            return true;
+        Sleep(25);
+    }
+    return false;
+}
 using Microsoft::WRL::ComPtr;
 class SettingsAutomation {
     ComPtr<IUIAutomation> automation;
@@ -78,8 +87,7 @@ class SettingsAutomation {
         }
         return result;
     }
-    ComPtr<IUIAutomationElement> find(IUIAutomationElement *parent, PROPERTYID property, const Str &text,
-                                      bool virtualized = false) const {
+    ComPtr<IUIAutomationElement> find(IUIAutomationElement *parent, PROPERTYID property, const Str &text) const {
         VARIANT value{};
         value.vt = VT_BSTR;
         value.bstrVal = SysAllocString(text.c_str());
@@ -92,23 +100,6 @@ class SettingsAutomation {
             parent->FindFirst(TreeScope_Descendants, condition.Get(), &result);
             if (result)
                 return result;
-            if (virtualized) {
-                ComPtr<IUIAutomationItemContainerPattern> items;
-                parent->GetCurrentPatternAs(UIA_ItemContainerPatternId, IID_PPV_ARGS(&items));
-                if (items) {
-                    value.vt = VT_BSTR;
-                    value.bstrVal = SysAllocString(text.c_str());
-                    items->FindItemByProperty(nullptr, property, value, &result);
-                    VariantClear(&value);
-                    if (result) {
-                        ComPtr<IUIAutomationVirtualizedItemPattern> item;
-                        result->GetCurrentPatternAs(UIA_VirtualizedItemPatternId, IID_PPV_ARGS(&item));
-                        if (item)
-                            item->Realize();
-                        return result;
-                    }
-                }
-            }
             Sleep(25);
         }
         throw std::runtime_error("WinUI automation element missing: " + utf8(text));
@@ -119,22 +110,24 @@ public:
         require(SUCCEEDED(CoCreateInstance(__uuidof(CUIAutomation), nullptr, CLSCTX_INPROC_SERVER,
                                             IID_PPV_ARGS(&automation))), "initialize UI Automation");
     }
-    ComPtr<IUIAutomationElement> control(HWND window, int id) const {
+    ComPtr<IUIAutomationElement> control(HWND window, const Str &id) const {
         ComPtr<IUIAutomationElement> root;
         auto hr = automation->ElementFromHandle(window, &root);
         if (FAILED(hr) || !root) {
             std::cerr << "UI Automation root returned " << std::hex << unsigned(hr) << std::dec << "\n";
             throw std::runtime_error("settings accessibility root");
         }
-        return find(root.Get(), UIA_AutomationIdPropertyId, std::to_wstring(id));
+        return find(root.Get(), UIA_AutomationIdPropertyId, id);
+    }
+    ComPtr<IUIAutomationElement> control(HWND window, int id) const {
+        return control(window, std::to_wstring(id));
     }
     void press(HWND window, int id) const {
         auto element = control(window, id);
         require(SUCCEEDED(pattern<IUIAutomationInvokePattern>(element.Get(), UIA_InvokePatternId)->Invoke()),
                 "invoke WinUI button");
     }
-    void setText(HWND window, int id, const wchar_t *value) const {
-        auto element = control(window, id);
+    void setText(const ComPtr<IUIAutomationElement> &element, const wchar_t *value) const {
         auto edit = pattern<IUIAutomationValuePattern>(element.Get(), UIA_ValuePatternId);
         BSTR text = SysAllocString(value);
         auto changed = edit->SetValue(text);
@@ -149,12 +142,26 @@ public:
         auto navigation = control(window, Pages);
         select(find(navigation.Get(), UIA_NamePropertyId, name).Get());
     }
-    void field(HWND window, Field field) const {
-        auto fields = control(window, Fields);
-        select(find(fields.Get(), UIA_AutomationIdPropertyId, L"field-" + std::to_wstring(field), true).Get());
+    ComPtr<IUIAutomationElement> field(HWND window, Field field) const {
+        return control(window, L"field-" + std::to_wstring(field));
+    }
+    void searchFor(HWND window, const wchar_t *query) const {
+        auto search = control(window, Search);
+        auto input = find(search.Get(), UIA_AutomationIdPropertyId, L"TextBox");
+        require(SUCCEEDED(input->SetFocus()), "focus the WinUI search input");
+        setText(input, query);
+        const DWORD thread = GetWindowThreadProcessId(window, nullptr);
+        GUITHREADINFO focus{sizeof(focus)};
+        require(waitUntil([&] {
+            return GetGUIThreadInfo(thread, &focus) && focus.hwndFocus && IsChild(window, focus.hwndFocus);
+        }), "locate the focused WinUI island");
+        require(PostMessageW(focus.hwndFocus, WM_KEYDOWN, VK_RETURN, 0x001C0001) &&
+                    PostMessageW(focus.hwndFocus, WM_KEYUP, VK_RETURN, 0xC01C0001),
+                "submit a WinUI settings search with Enter");
     }
     void chooseDirection(HWND window) const {
-        auto combo = control(window, Choice);
+        auto combo = field(window, NoteSheenDirection);
+        require(SUCCEEDED(combo->SetFocus()), "focus the inline direction menu");
         auto expand = pattern<IUIAutomationExpandCollapsePattern>(combo.Get(), UIA_ExpandCollapsePatternId);
         require(SUCCEEDED(expand->Expand()), "open the direction menu");
         auto vertical = find(combo.Get(), UIA_NamePropertyId, L"竖向");
@@ -164,8 +171,7 @@ public:
         select(find(combo.Get(), UIA_NamePropertyId, L"横向").Get());
         expand->Collapse();
     }
-    void toggle(HWND window, int id) const {
-        auto element = control(window, id);
+    void toggle(const ComPtr<IUIAutomationElement> &element) const {
         require(SUCCEEDED(pattern<IUIAutomationTogglePattern>(element.Get(), UIA_TogglePatternId)->Toggle()),
                 "toggle WinUI switch");
     }
@@ -181,14 +187,36 @@ public:
     }
     void disconnect() { automation.Reset(); }
 };
-template <typename Predicate>
-static bool waitUntil(Predicate ready) {
-    for (int i = 0; i < 80; ++i) {
-        if (ready())
-            return true;
-        Sleep(25);
+static void checkSettingsWidth(const SettingsAutomation &automation, HWND window) {
+    auto heading = automation.control(window, Heading);
+    auto editor = automation.control(window, Bind);
+    const auto dpi = GetDpiForWindow(window);
+    for (int width : {1060, 1286, 1500, 1060}) {
+        require(SetWindowPos(window, nullptr, 0, 0, MulDiv(width, dpi, 96), MulDiv(720, dpi, 96),
+                             SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE), "resize expanded settings");
+        RECT client{}, title{}, button{};
+        POINT origin{};
+        GetClientRect(window, &client);
+        ClientToScreen(window, &origin);
+        const LONG paneLeft = origin.x + MulDiv(204, dpi, 96);
+        const LONG paneRight = origin.x + client.right;
+        bool visible = waitUntil([&] {
+            BOOL offscreen = TRUE;
+            if (FAILED(heading->get_CurrentBoundingRectangle(&title)) ||
+                FAILED(editor->get_CurrentBoundingRectangle(&button)) ||
+                FAILED(editor->get_CurrentIsOffscreen(&offscreen)) || offscreen)
+                return false;
+            auto leftGap = title.left - paneLeft;
+            auto rightGap = paneRight - button.right;
+            return leftGap >= 0 && rightGap >= 0 && button.right > button.left &&
+                   std::abs(leftGap - rightGap) <= MulDiv(36, dpi, 96);
+        });
+        if (!visible)
+            std::cerr << "settings at " << width << " DIP: pane " << paneLeft << ".." << paneRight
+                      << ", heading starts at " << title.left << ", edit button " << button.left << ".."
+                      << button.right << '\n';
+        require(visible, "expanded settings keep the inline controls inside the centered content column");
     }
-    return false;
 }
 static unsigned long long ticks(HANDLE proc) {
     FILETIME c, e, k, u;
@@ -583,8 +611,23 @@ int wmain(int argc, wchar_t **argv) {
         require(settings != nullptr, "settings window");
         RECT initial{}, preview{}, restored{};
         GetWindowRect(overlay, &initial);
-        automation.field(settings, Width);
-        automation.setText(settings, Value, L"604");
+        auto dpi = GetDpiForWindow(settings);
+        require(SetWindowPos(settings, nullptr, 0, 0, MulDiv(700, dpi, 96), MulDiv(560, dpi, 96),
+                             SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE), "resize settings to compact width");
+        automation.searchFor(settings, L"窗口宽");
+        auto width = automation.field(settings, Width);
+        RECT editor{}, save{}, window{};
+        auto saveButton = automation.control(settings, Save);
+        GetWindowRect(settings, &window);
+        require(waitUntil([&] {
+            BOOL focused = FALSE;
+            return SUCCEEDED(width->get_CurrentHasKeyboardFocus(&focused)) && focused &&
+                   SUCCEEDED(width->get_CurrentBoundingRectangle(&editor)) &&
+                   SUCCEEDED(saveButton->get_CurrentBoundingRectangle(&save)) &&
+                   editor.left >= window.left && editor.top >= window.top && editor.right <= window.right &&
+                   editor.bottom > editor.top && editor.bottom < save.top && save.bottom <= window.bottom;
+        }), "search focuses the visible inline editor above the fixed footer at compact width");
+        automation.setText(width, L"604");
         require(waitUntil([&] {
             GetWindowRect(overlay, &preview);
             return preview.right - preview.left > initial.right - initial.left;
@@ -594,9 +637,10 @@ int wmain(int argc, wchar_t **argv) {
         require(EqualRect(&initial, &restored) && !std::filesystem::exists(file), "cancel rollback");
         SendMessageW(overlay, WM_COMMAND, OpenSettings, 0);
         settings = waitWindow(L"MusePiano.Settings", process.dwProcessId);
-        automation.setText(settings, Name, L"测试方案");
-        automation.field(settings, Width);
-        automation.setText(settings, Value, L"604");
+        automation.setText(automation.control(settings, Name), L"测试方案");
+        automation.page(settings, L"布局与窗口");
+        checkSettingsWidth(automation, settings);
+        automation.setText(automation.field(settings, Width), L"604");
         require(waitUntil([&] {
             RECT changed{};
             GetWindowRect(overlay, &changed);
@@ -610,7 +654,7 @@ int wmain(int argc, wchar_t **argv) {
                     loaded.profiles[builtinCount].name == L"测试方案" &&
                     loaded.profiles[builtinCount].values[Width] == 604,
                 "saved profile");
-        automation.setText(settings, Value, L"740");
+        automation.setText(automation.field(settings, Width), L"740");
         SendMessageW(settings, WM_CLOSE, 0, 0);
         GetWindowRect(overlay, &restored);
         require(EqualRect(&preview, &restored), "rollback to latest save");
@@ -621,11 +665,9 @@ int wmain(int argc, wchar_t **argv) {
         SendMessageW(overlay, WM_COMMAND, OpenSettings, 0);
         settings = waitWindow(L"MusePiano.Settings", process.dwProcessId);
         automation.page(settings, L"表面动画");
-        automation.field(settings, NoteSheenDirection);
         automation.chooseDirection(settings);
         automation.page(settings, L"音符样式");
-        automation.field(settings, HeadLight);
-        automation.toggle(settings, ToggleValue);
+        automation.toggle(automation.field(settings, HeadLight));
         automation.press(settings, Save);
         require(waitUntil([&] { return readStore(loaded, file, err) && loaded.active >= builtinCount; }) &&
                     loaded.profiles[loaded.active].values[NoteSheenDirection] == 0 &&
