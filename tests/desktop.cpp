@@ -6,6 +6,10 @@
 #include <fstream>
 #include <mmsystem.h>
 #include <numbers>
+#include <UIAutomation.h>
+#include <roapi.h>
+#include <wrl/client.h>
+#include <thread>
 
 using namespace piano;
 using namespace piano::controls;
@@ -41,24 +45,128 @@ static void require(bool ok, const char *label) {
 }
 static HWND waitWindow(const wchar_t *cls, DWORD pid) {
     for (int i = 0; i < 250; ++i) {
-        HWND found = FindWindowW(cls, nullptr);
-        DWORD owner = 0;
-        if (found && GetWindowThreadProcessId(found, &owner) && owner == pid)
-            return found;
+        HWND found{};
+        while ((found = FindWindowExW(nullptr, found, cls, nullptr))) {
+            DWORD owner = 0;
+            if (GetWindowThreadProcessId(found, &owner) && owner == pid)
+                return found;
+        }
         Sleep(20);
     }
     return nullptr;
 }
-static void press(HWND window, int id) {
-    SendMessageW(window, WM_COMMAND, MAKEWPARAM(id, BN_CLICKED), LPARAM(GetDlgItem(window, id)));
-}
-static void selectList(HWND window, int id, int item) {
-    HWND list = GetDlgItem(window, id);
-    SendMessageW(list, LB_SETCURSEL, item, 0);
-    SendMessageW(window, WM_COMMAND, MAKEWPARAM(id, LBN_SELCHANGE), LPARAM(list));
-}
-static void setText(HWND window, int id, const wchar_t *value) {
-    SendMessageW(GetDlgItem(window, id), WM_SETTEXT, 0, LPARAM(value));
+using Microsoft::WRL::ComPtr;
+class SettingsAutomation {
+    ComPtr<IUIAutomation> automation;
+
+    template <typename Pattern>
+    ComPtr<Pattern> pattern(IUIAutomationElement *element, PATTERNID id) const {
+        ComPtr<Pattern> result;
+        require(SUCCEEDED(element->GetCurrentPatternAs(id, IID_PPV_ARGS(&result))) && result,
+                "WinUI accessibility pattern");
+        return result;
+    }
+    ComPtr<IUIAutomationElement> find(IUIAutomationElement *parent, PROPERTYID property, const Str &text,
+                                      bool virtualized = false) const {
+        VARIANT value{};
+        value.vt = VT_BSTR;
+        value.bstrVal = SysAllocString(text.c_str());
+        ComPtr<IUIAutomationCondition> condition;
+        auto hr = automation->CreatePropertyCondition(property, value, &condition);
+        VariantClear(&value);
+        require(SUCCEEDED(hr), "WinUI accessibility property");
+        for (int attempt = 0; attempt < 80; ++attempt) {
+            ComPtr<IUIAutomationElement> result;
+            parent->FindFirst(TreeScope_Descendants, condition.Get(), &result);
+            if (result)
+                return result;
+            if (virtualized) {
+                ComPtr<IUIAutomationItemContainerPattern> items;
+                parent->GetCurrentPatternAs(UIA_ItemContainerPatternId, IID_PPV_ARGS(&items));
+                if (items) {
+                    value.vt = VT_BSTR;
+                    value.bstrVal = SysAllocString(text.c_str());
+                    items->FindItemByProperty(nullptr, property, value, &result);
+                    VariantClear(&value);
+                    if (result) {
+                        ComPtr<IUIAutomationVirtualizedItemPattern> item;
+                        result->GetCurrentPatternAs(UIA_VirtualizedItemPatternId, IID_PPV_ARGS(&item));
+                        if (item)
+                            item->Realize();
+                        return result;
+                    }
+                }
+            }
+            Sleep(25);
+        }
+        throw std::runtime_error("WinUI automation element missing");
+    }
+
+public:
+    SettingsAutomation() {
+        require(SUCCEEDED(CoCreateInstance(__uuidof(CUIAutomation), nullptr, CLSCTX_INPROC_SERVER,
+                                            IID_PPV_ARGS(&automation))), "initialize UI Automation");
+    }
+    ComPtr<IUIAutomationElement> control(HWND window, int id) const {
+        ComPtr<IUIAutomationElement> root;
+        auto hr = automation->ElementFromHandle(window, &root);
+        if (FAILED(hr) || !root) {
+            std::cerr << "UI Automation root returned " << std::hex << unsigned(hr) << std::dec << "\n";
+            throw std::runtime_error("settings accessibility root");
+        }
+        return find(root.Get(), UIA_AutomationIdPropertyId, std::to_wstring(id));
+    }
+    void press(HWND window, int id) const {
+        auto element = control(window, id);
+        require(SUCCEEDED(pattern<IUIAutomationInvokePattern>(element.Get(), UIA_InvokePatternId)->Invoke()),
+                "invoke WinUI button");
+    }
+    void setText(HWND window, int id, const wchar_t *value) const {
+        auto element = control(window, id);
+        auto edit = pattern<IUIAutomationValuePattern>(element.Get(), UIA_ValuePatternId);
+        BSTR text = SysAllocString(value);
+        auto changed = edit->SetValue(text);
+        SysFreeString(text);
+        require(SUCCEEDED(changed), "edit WinUI text");
+    }
+    void select(IUIAutomationElement *item) const {
+        require(SUCCEEDED(pattern<IUIAutomationSelectionItemPattern>(item, UIA_SelectionItemPatternId)->Select()),
+                "select WinUI item");
+    }
+    void page(HWND window, const wchar_t *name) const {
+        auto navigation = control(window, Pages);
+        select(find(navigation.Get(), UIA_NamePropertyId, name).Get());
+    }
+    void field(HWND window, Field field) const {
+        auto fields = control(window, Fields);
+        select(find(fields.Get(), UIA_AutomationIdPropertyId, L"field-" + std::to_wstring(field), true).Get());
+    }
+    void chooseDirection(HWND window) const {
+        auto combo = control(window, Choice);
+        auto expand = pattern<IUIAutomationExpandCollapsePattern>(combo.Get(), UIA_ExpandCollapsePatternId);
+        require(SUCCEEDED(expand->Expand()), "open the direction menu");
+        auto vertical = find(combo.Get(), UIA_NamePropertyId, L"竖向");
+        BOOL selected = FALSE;
+        require(SUCCEEDED(pattern<IUIAutomationSelectionItemPattern>(vertical.Get(), UIA_SelectionItemPatternId)
+                              ->get_CurrentIsSelected(&selected)) && selected, "rainbow vertical default");
+        select(find(combo.Get(), UIA_NamePropertyId, L"横向").Get());
+        expand->Collapse();
+    }
+    void toggle(HWND window, int id) const {
+        auto element = control(window, id);
+        require(SUCCEEDED(pattern<IUIAutomationTogglePattern>(element.Get(), UIA_TogglePatternId)->Toggle()),
+                "toggle WinUI switch");
+    }
+    void disconnect() { automation.Reset(); }
+};
+template <typename Predicate>
+static bool waitUntil(Predicate ready) {
+    for (int i = 0; i < 80; ++i) {
+        if (ready())
+            return true;
+        Sleep(25);
+    }
+    return false;
 }
 static unsigned long long ticks(HANDLE proc) {
     FILETIME c, e, k, u;
@@ -286,22 +394,45 @@ static void interactionChecks(const std::filesystem::path &file) {
         input.data.keyboard.Flags = WORD((scan & 256 ? RI_KEY_E0 : 0) | (down ? 0 : RI_KEY_BREAK));
         keyboardPacket(input, offsetof(RAWINPUT, data) + sizeof(RAWKEYBOARD), app.settings);
     };
-    wc.lpszClassName = L"MusePiano.Settings";
-    wc.lpfnWndProc = settingsProc;
-    require(RegisterClassW(&wc) != 0, "settings class");
-    app.openSettings();
-    HWND list = GetDlgItem(app.settings, Pages);
-    SetFocus(list);
-    require(list && GetFocus() == list, "settings list has focus");
+    require(SUCCEEDED(RoInitialize(RO_INIT_SINGLETHREADED)), "settings apartment");
+    Str openError;
+    if (!app.openSettings(openError)) {
+        const auto size = WideCharToMultiByte(CP_UTF8, 0, openError.data(), int(openError.size()), nullptr, 0,
+                                              nullptr, nullptr);
+        std::string details(size, '\0');
+        WideCharToMultiByte(CP_UTF8, 0, openError.data(), int(openError.size()), details.data(), size,
+                            nullptr, nullptr);
+        std::cerr << details << "\n";
+        shutdownSettings();
+        RoUninitialize();
+        throw std::runtime_error("open WinUI settings");
+    }
+    auto pump = [] {
+        MSG message{};
+        while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+            if (translateSettingsMessage(message))
+                continue;
+            TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+    };
+    pump();
+    focusSettings(SettingsFocus::Preview);
+    pump();
     packet(0x20, true);
-    require(RenderProbe::held(app.renderer, 0x20), "configured key responds with settings list focused");
-    SetFocus(GetDlgItem(app.settings, Name));
+    require(RenderProbe::held(app.renderer, 0x20), "configured key responds in the preview area");
+    require(waitUntil([&] {
+        pump();
+        focusSettings(SettingsFocus::Name);
+        pump();
+        return settingsTyping();
+    }), "WinUI name field has focus");
     packet(0x20, false);
     require(!RenderProbe::held(app.renderer, 0x20), "key releases after focus moves to text");
     packet(0x20, true);
     require(!RenderProbe::held(app.renderer, 0x20), "typing a name stays quiet");
     packet(0x20, false);
-    SetFocus(list);
+    focusSettings(SettingsFocus::Preview);
     app.recording = 1;
     packet(0x20, true);
     packet(0x20, true);
@@ -310,6 +441,8 @@ static void interactionChecks(const std::filesystem::path &file) {
     packet(0x20, true);
     require(RenderProbe::held(app.renderer, 0x20), "fresh press after recording previews normally");
     app.closeSettings();
+    shutdownSettings();
+    RoUninitialize();
     packet(0x33, true);
     packet(0x20, true);
     packet(0x20, true);
@@ -363,9 +496,10 @@ static void interactionChecks(const std::filesystem::path &file) {
 int wmain(int argc, wchar_t **argv) {
     if (argc != 2)
         return 2;
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     auto name = L"MusePiano.Test." + std::to_wstring(GetCurrentProcessId());
     auto desktop = CreateDesktopW(name.c_str(), nullptr, nullptr, 0, GENERIC_ALL, nullptr);
-    if (!desktop || !SetThreadDesktop(desktop)) {
+    if (!desktop) {
         std::cerr << "private desktop unavailable " << GetLastError() << "\n";
         return 1;
     }
@@ -374,11 +508,27 @@ int wmain(int argc, wchar_t **argv) {
     PROCESS_INFORMATION process{};
     HWND overlay = nullptr;
     int result = 0;
+    bool automationApartment = false;
     try {
-        renderChecks();
-        interactionChecks(dir / L"layout.cfg");
+        std::exception_ptr workerError;
+        std::thread worker([&] {
+            try {
+                require(SetThreadDesktop(desktop) != FALSE, "switch to the isolated desktop");
+                renderChecks();
+                interactionChecks(dir / L"layout.cfg");
+            } catch (...) {
+                workerError = std::current_exception();
+            }
+        });
+        worker.join();
+        CloseDesktop(desktop);
+        if (workerError)
+            std::rethrow_exception(workerError);
+        // WinUI 的跨进程辅助功能由当前交互桌面的 UI Automation 代理提供。
+        require(SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED)), "automation apartment");
+        automationApartment = true;
+        SettingsAutomation automation;
         STARTUPINFOW si{sizeof(si)};
-        si.lpDesktop = name.data();
         Str cmd = L"\"" + Str(argv[1]) + L"\" --config \"" + file.wstring() + L"\"";
         require(CreateProcessW(argv[1], cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si,
                                &process) != FALSE,
@@ -406,29 +556,29 @@ int wmain(int argc, wchar_t **argv) {
         require(settings != nullptr, "settings window");
         RECT initial{}, preview{}, restored{};
         GetWindowRect(overlay, &initial);
-        // 布局页的前四项依次为坐标和尺寸。
-        selectList(settings, Fields, 2);
-        setText(settings, Value, L"604");
-        GetWindowRect(overlay, &preview);
-        require(preview.right - preview.left > initial.right - initial.left, "live size preview");
+        automation.field(settings, Width);
+        automation.setText(settings, Value, L"604");
+        require(waitUntil([&] {
+            GetWindowRect(overlay, &preview);
+            return preview.right - preview.left > initial.right - initial.left;
+        }), "live size preview");
         SendMessageW(settings, WM_CLOSE, 0, 0);
         GetWindowRect(overlay, &restored);
         require(EqualRect(&initial, &restored) && !std::filesystem::exists(file), "cancel rollback");
         SendMessageW(overlay, WM_COMMAND, OpenSettings, 0);
         settings = waitWindow(L"MusePiano.Settings", process.dwProcessId);
-        setText(settings, Name, L"测试方案");
-        selectList(settings, Fields, 2);
-        setText(settings, Value, L"604");
-        HWND save = FindWindowExW(settings, nullptr, L"Button", L"保存");
-        require(save != nullptr, "save control");
-        press(settings, GetDlgCtrlID(save));
+        automation.setText(settings, Name, L"测试方案");
+        automation.field(settings, Width);
+        automation.setText(settings, Value, L"604");
+        automation.press(settings, Save);
         Store loaded;
         Str err;
-        require(readStore(loaded, file, err) && loaded.active == builtinCount &&
+        require(waitUntil([&] { return std::filesystem::exists(file); }) &&
+                    readStore(loaded, file, err) && loaded.active == builtinCount &&
                     loaded.profiles[builtinCount].name == L"测试方案" &&
                     loaded.profiles[builtinCount].values[Width] == 604,
                 "saved profile");
-        setText(settings, Value, L"740");
+        automation.setText(settings, Value, L"740");
         SendMessageW(settings, WM_CLOSE, 0, 0);
         GetWindowRect(overlay, &restored);
         require(EqualRect(&preview, &restored), "rollback to latest save");
@@ -437,32 +587,28 @@ int wmain(int argc, wchar_t **argv) {
         SendMessageW(overlay, WM_COMMAND, ProfileMenu + static_cast<unsigned>(Preset::Rainbow), 0);
         SendMessageW(overlay, WM_COMMAND, OpenSettings, 0);
         settings = waitWindow(L"MusePiano.Settings", process.dwProcessId);
-        auto selectNamed = [&](int list, const wchar_t *label) {
-            int index = int(SendMessageW(GetDlgItem(settings, list), LB_FINDSTRING, WPARAM(-1), LPARAM(label)));
-            require(index >= 0, "named settings row");
-            selectList(settings, list, index);
-        };
-        selectNamed(Pages, L"表面动画");
-        selectNamed(Fields, L"音符流光方向");
-        HWND direction = GetDlgItem(settings, Choice);
-        require(IsWindowVisible(direction) && SendMessageW(direction, CB_GETCURSEL, 0, 0) == 1,
-                "rainbow vertical default");
-        SendMessageW(direction, CB_SETCURSEL, 0, 0);
-        SendMessageW(settings, WM_COMMAND, MAKEWPARAM(Choice, CBN_SELCHANGE), LPARAM(direction));
-        selectNamed(Pages, L"音符样式");
-        selectNamed(Fields, L"音符头部亮光");
-        SendMessageW(GetDlgItem(settings, ToggleValue), BM_CLICK, 0, 0);
-        press(settings, Save);
-        require(readStore(loaded, file, err) && loaded.active >= builtinCount &&
+        automation.page(settings, L"表面动画");
+        automation.field(settings, NoteSheenDirection);
+        automation.chooseDirection(settings);
+        automation.page(settings, L"音符样式");
+        automation.field(settings, HeadLight);
+        automation.toggle(settings, ToggleValue);
+        automation.press(settings, Save);
+        require(waitUntil([&] { return readStore(loaded, file, err) && loaded.active >= builtinCount; }) &&
                     loaded.profiles[loaded.active].values[NoteSheenDirection] == 0 &&
                     loaded.profiles[loaded.active].values[HeadLight] == 0 &&
                     loaded.profiles[loaded.active].values[NoteHalo] == 1,
                 "independent lights and saved wave direction");
+        automation.disconnect();
+        CoUninitialize();
+        automationApartment = false;
         SendMessageW(settings, WM_CLOSE, 0, 0);
         SendMessageW(overlay, WM_COMMAND, Exit, 0);
-        require(WaitForSingleObject(process.hProcess, 4000) == WAIT_OBJECT_0, "clean exit");
+        require(WaitForSingleObject(process.hProcess, 8000) == WAIT_OBJECT_0, "clean exit");
+        DWORD exitCode = 0;
+        require(GetExitCodeProcess(process.hProcess, &exitCode) && exitCode == 0, "successful exit status");
         std::cout
-            << "isolated desktop: overlay, visual states, preview, rollback, save and tray actions OK\n";
+            << "WinUI Automation: overlay, visual states, preview, rollback, save and tray actions OK\n";
     } catch (const std::exception &e) {
         std::cerr << "FAIL: " << e.what() << "\n";
         result = 1;
@@ -480,5 +626,7 @@ int wmain(int argc, wchar_t **argv) {
     std::error_code ec;
     std::filesystem::remove(file, ec);
     std::filesystem::remove(dir, ec);
+    if (automationApartment)
+        CoUninitialize();
     return result;
 }

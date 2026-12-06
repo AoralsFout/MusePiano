@@ -4,7 +4,7 @@ MusePiano 是 Windows 11 x64 的透明键盘可视化工具。按住键时，音
 
 ## 开始使用
 
-1. 从 [GitHub Releases 下载 Windows x64 便携包](https://github.com/AoralsFout/MusePiano/releases/latest/download/MusePiano-Windows-x64.zip)，解压后双击 `MusePiano.exe`。
+1. 从 [GitHub Releases 下载 Windows x64 便携包](https://github.com/AoralsFout/MusePiano/releases/latest/download/MusePiano-Windows-x64.zip)，解压整个 ZIP，再双击 `MusePiano.exe`。
 2. 试按 **D、F、J、K**。默认是“简约”方案。覆盖层平时允许鼠标穿过，也不会占用键盘焦点。
 3. 在任务栏右下角找到青色键盘图标。**单击**切换显示与隐藏，**右键**打开设置、切换方案或退出。图标也可能位于托盘的折叠菜单中。
 4. **按住右 Alt**，拖动覆盖层内部来移动，拖边缘或四角来调整大小。松开后点“保存布局”或“撤销”。设置窗口已经打开时，坐标和尺寸会同步到当前草稿。
@@ -43,6 +43,6 @@ MusePiano 是 Windows 11 x64 的透明键盘可视化工具。按住键时，音
 
 ## 从源码构建
 
-安装 Visual Studio 的“使用 C++ 的桌面开发”、Windows 11 SDK，以及适用于 Windows 的 CMake 工具。在项目根目录运行 `tools\build.cmd`，生成的 ZIP 位于 `dist\`。开发者文档介绍了构建、测试和模块边界。[开发者 README](docs/README.md)
+安装 Visual Studio 的“使用 C++ 的桌面开发”、Windows 11 SDK，以及适用于 Windows 的 CMake 工具。在项目根目录运行 `tools\build.cmd`。首次构建从 NuGet 获取 WinUI 3 等依赖，生成的 ZIP 位于 `dist\`。开发者文档介绍了构建、测试和模块边界。[开发者 README](docs/README.md)
 
 本项目采用 [MIT 许可证](LICENSE)。

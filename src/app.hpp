@@ -7,7 +7,7 @@ constexpr UINT TrayEvent = WM_APP + 1;
 enum MenuId { ShowHide = 4001, OpenSettings, Exit, QuickSave, QuickUndo, ProfileMenu = 5000 };
 struct App {
     HINSTANCE instance{};
-    HWND overlay{}, settings{}, bar{}, trial{};
+    HWND overlay{}, settings{}, bar{};
     HFONT font{};
     Store saved = defaults();
     Profile draft;
@@ -29,7 +29,7 @@ struct App {
     void place();
     void draw();
     void visibility();
-    void openSettings();
+    bool openSettings(Str &error);
     void closeSettings();
     void refreshSettings();
     void updateGeometryFields();
@@ -43,7 +43,11 @@ struct App {
 extern App app;
 int run(HINSTANCE instance);
 void keyboardPacket(const RAWINPUT &packet, UINT bytes, HWND foreground);
+bool settingsTyping();
+enum class SettingsFocus { Name, Preview };
+void focusSettings(SettingsFocus target);
+bool translateSettingsMessage(MSG &message);
+void shutdownSettings();
 LRESULT CALLBACK overlayProc(HWND, UINT, WPARAM, LPARAM);
-LRESULT CALLBACK settingsProc(HWND, UINT, WPARAM, LPARAM);
 LRESULT CALLBACK barProc(HWND, UINT, WPARAM, LPARAM);
 }

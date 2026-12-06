@@ -1,15 +1,41 @@
 #include "app.hpp"
 #include "control_ids.hpp"
-#include <commdlg.h>
-#include <windowsx.h>
+#include <Microsoft.UI.Dispatching.Interop.h>
+#include <winrt/Microsoft.UI.Interop.h>
+#include <dwmapi.h>
+#include <winrt/Microsoft.UI.Content.h>
+#include <winrt/Microsoft.UI.Dispatching.h>
+#include <winrt/Microsoft.UI.Xaml.Automation.h>
+#include <winrt/Microsoft.UI.Xaml.Controls.h>
+#include <winrt/Microsoft.UI.Xaml.Controls.Primitives.h>
+#include <winrt/Microsoft.UI.Xaml.Hosting.h>
+#include <winrt/Microsoft.UI.Xaml.Input.h>
+#include <winrt/Microsoft.UI.Xaml.Markup.h>
+#include <winrt/Microsoft.UI.Xaml.Media.h>
+#include <winrt/Microsoft.UI.Xaml.XamlTypeInfo.h>
+#include <winrt/Windows.Foundation.h>
+#include <winrt/Windows.Foundation.Collections.h>
+#include <winrt/Windows.System.h>
 #include <cwctype>
+#include <functional>
 #include <sstream>
 #include <iomanip>
-#include <set>
 
+STDAPI WindowsAppRuntime_EnsureIsLoaded();
 namespace piano {
 using namespace controls;
 namespace {
+namespace xaml = winrt::Microsoft::UI::Xaml;
+namespace ux = xaml::Controls;
+namespace uiInput = xaml::Input;
+using winrt::box_value;
+using winrt::hstring;
+using winrt::unbox_value;
+using winrt::Microsoft::UI::Dispatching::DispatcherQueueController;
+using xaml::Automation::AutomationProperties;
+
+enum class Event { Action, Selection, Text, LostFocus, DropDown };
+constexpr wchar_t settingsClass[] = L"MusePiano.Settings";
 enum Page {
     WindowPage,
     BindingsPage,
@@ -24,49 +50,76 @@ const wchar_t *pages[] = {L"布局与窗口", L"监听按键", L"键帽样式", 
                           L"表面动画",   L"接缝特效", L"音频频谱", L"按下特效"};
 const Group groups[] = {Layout, Keys, Keys, Notes, Surface, Junction, Spectrum, Strike};
 struct View {
-    int page = 0, index = 0, scope = -1;
+    int page = WindowPage, index = 0, scope = -1;
     Field field = X;
     bool sync = false, restoreHidden = false;
-    HWND win{};
-    HFONT font{};
-    int drag = -1;
     std::vector<Field> rows;
     std::vector<Str> sources;
-    COLORREF custom[16]{};
+    std::array<winrt::Windows::Foundation::IInspectable, ControlCount - Profiles> elements;
+    xaml::Hosting::DesktopWindowXamlSource island{nullptr};
+    ux::ContentDialog dialog{nullptr};
+    ux::Grid root{nullptr};
+    ux::Border fieldsCard{nullptr}, keysCard{nullptr};
 } ui;
+struct Runtime {
+    DispatcherQueueController queue{nullptr};
+    xaml::Application application{nullptr};
+    xaml::Hosting::WindowsXamlManager manager{nullptr};
+} runtime;
+struct SettingsApplication : xaml::ApplicationT<SettingsApplication, xaml::Markup::IXamlMetadataProvider> {
+    xaml::XamlTypeInfo::XamlControlsXamlMetaDataProvider controls{nullptr};
+
+    auto provider() {
+        if (!controls)
+            controls = xaml::XamlTypeInfo::XamlControlsXamlMetaDataProvider();
+        return controls;
+    }
+    auto GetXamlType(const winrt::Windows::UI::Xaml::Interop::TypeName &type) {
+        return provider().GetXamlType(type);
+    }
+    auto GetXamlType(const hstring &name) { return provider().GetXamlType(name); }
+    auto GetXmlnsDefinitions() { return provider().GetXmlnsDefinitions(); }
+};
 struct Sync {
     bool before = ui.sync;
     Sync() { ui.sync = true; }
     ~Sync() { ui.sync = before; }
 };
-HWND control(int id) { return GetDlgItem(ui.win, id); }
+template <typename T = xaml::FrameworkElement>
+T control(int id) {
+    return ui.elements[id - Profiles].as<T>();
+}
 void caption(int id, const Str &s) {
-    HWND h = control(id);
-    if (h)
-        SetWindowTextW(h, s.c_str());
+    auto element = control(id);
+    if (auto text = element.try_as<ux::TextBlock>())
+        text.Text(hstring{s});
+    else if (auto edit = element.try_as<ux::TextBox>()) {
+        if (edit.Text() != hstring{s})
+            edit.Text(hstring{s});
+    } else
+        element.as<ux::ContentControl>().Content(box_value(hstring{s}));
 }
-Str content(int id) {
-    HWND h = control(id);
-    int n = GetWindowTextLengthW(h);
-    Str s(n + 1, 0);
-    GetWindowTextW(h, s.data(), n + 1);
-    s.resize(n);
-    return s;
+Str content(int id) { return Str(control<ux::TextBox>(id).Text()); }
+void show(int id, bool yes) {
+    control(id).Visibility(yes ? xaml::Visibility::Visible : xaml::Visibility::Collapsed);
 }
-void show(int id, bool yes) { ShowWindow(control(id), yes ? SW_SHOW : SW_HIDE); }
-void enable(int id, bool yes) { EnableWindow(control(id), yes); }
-int selection(int id, bool combo = false) {
-    return int(SendMessageW(control(id), combo ? CB_GETCURSEL : LB_GETCURSEL, 0, 0));
+void enable(int id, bool yes) { control<ux::Control>(id).IsEnabled(yes); }
+
+ux::Primitives::Selector selector(int id) { return control<ux::Primitives::Selector>(id); }
+int selection(int id) { return selector(id).SelectedIndex(); }
+void choose(int id, int index) { selector(id).SelectedIndex(index); }
+void item(int id, const Str &label) {
+    if (id == Fields || id == KeyList) {
+        ux::ListViewItem row;
+        row.Content(box_value(hstring{label}));
+        selector(id).Items().Append(row);
+    } else
+        selector(id).Items().Append(box_value(hstring{label}));
 }
-void choose(int id, int i, bool combo = false) {
-    SendMessageW(control(id), combo ? CB_SETCURSEL : LB_SETCURSEL, i, 0);
+void renameItem(int id, int index, const Str &label) {
+    selector(id).Items().GetAt(index).as<ux::ListViewItem>().Content(box_value(hstring{label}));
 }
-void item(int id, const Str &s, bool combo = false) {
-    SendMessageW(control(id), combo ? CB_ADDSTRING : LB_ADDSTRING, 0, LPARAM(s.c_str()));
-}
-void empty(int id, bool combo = false) {
-    SendMessageW(control(id), combo ? CB_RESETCONTENT : LB_RESETCONTENT, 0, 0);
-}
+void empty(int id) { selector(id).Items().Clear(); }
 Str format(Field f, double x) {
     if (specs[f].kind == Direction)
         return x == 0 ? L"横向" : L"竖向";
@@ -116,65 +169,6 @@ void status() {
     else
         caption(Status, L"当前方案已载入");
 }
-void layout() {
-    if (!ui.win)
-        return;
-    RECT r{};
-    GetClientRect(ui.win, &r);
-    float d = GetDpiForWindow(ui.win) / 96.f;
-    int w = int(r.right / d), h = int(r.bottom / d);
-    auto move = [&](int id, int x, int y, int cw, int ch) {
-        MoveWindow(control(id), int(x * d), int(y * d), int(cw * d), int(ch * d), TRUE);
-    };
-    int x = 170, right = w - 18, inner = right - x;
-    move(ProfileTitle, 18, 14, 66, 22);
-    move(Profiles, 84, 11, 152, 300);
-    move(NameTitle, 250, 14, 42, 22);
-    move(Name, 292, 10, std::max(90, w - 508), 26);
-    move(Duplicate, w - 202, 9, 88, 28);
-    move(Delete, w - 106, 9, 88, 28);
-    move(Pages, 16, 58, 137, h - 134);
-    move(Heading, x, 59, inner, 26);
-    move(Scope, x, 90, inner, 360);
-    move(Bind, x, 90, inner, 29);
-    move(Source, x, 90, inner, 400);
-    move(Fields, x, 132, inner, h - 330);
-    move(ValueTitle, x, h - 187, inner, 21);
-    move(Value, x, h - 161, inner - 130, 27);
-    move(ToggleValue, x, h - 161, inner - 130, 27);
-    move(Choice, x, h - 161, inner - 130, 90);
-    move(Pick, right - 122, h - 162, 122, 28);
-    move(Inherit, right - 122, h - 130, 122, 26);
-    move(Hint, x, h - 127, inner - 128, 43);
-    move(KeyList, x, 95, inner - 135, h - 295);
-    move(Add, right - 123, 95, 123, 29);
-    move(Remove, right - 123, 132, 123, 29);
-    move(Up, right - 123, 178, 123, 29);
-    move(Down, right - 123, 215, 123, 29);
-    move(LabelTitle, x, h - 188, inner, 22);
-    move(Label, x, h - 162, inner, 27);
-    move(ThemePick, 16, h - 66, 136, 26);
-    move(ThemeApply, 16, h - 36, 136, 26);
-    move(Trial, x, h - 67, inner, 28);
-    move(Status, x, h - 31, std::max(80, inner - 255), 24);
-    move(Defaults, right - 249, h - 36, 90, 27);
-    move(Save, right - 151, h - 36, 75, 27);
-    move(Close, right - 70, h - 36, 70, 27);
-}
-void make(int id, const wchar_t *cls, const wchar_t *text, DWORD style = 0) {
-    bool passive = Str(cls) == L"STATIC";
-    HWND h = CreateWindowExW(Str(cls) == L"EDIT" || Str(cls) == L"LISTBOX" ? WS_EX_CLIENTEDGE : 0, cls, text,
-                             WS_CHILD | WS_VISIBLE | (passive ? 0 : WS_TABSTOP) | style, 0, 0, 0, 0, ui.win,
-                             reinterpret_cast<HMENU>(INT_PTR(id)), app.instance, nullptr);
-    SendMessageW(h, WM_SETFONT, WPARAM(ui.font), 0);
-}
-void makeFont() {
-    if (ui.font)
-        DeleteObject(ui.font);
-    float dpi = GetDpiForWindow(ui.win) / 96.f;
-    ui.font = CreateFontW(-int(15 * dpi), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
-                          CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Microsoft YaHei UI");
-}
 Str rowText(Field f) {
     auto k = overrideKey();
     Str s = specs[f].label;
@@ -192,6 +186,9 @@ void rows() {
         if (specs[i].group == groups[ui.page]) {
             ui.rows.push_back(Field(i));
             item(Fields, rowText(Field(i)));
+            auto items = selector(Fields).Items();
+            AutomationProperties::SetAutomationId(items.GetAt(items.Size() - 1).as<ux::ListViewItem>(),
+                                                  L"field-" + winrt::to_hstring(i));
         }
     auto it = std::find(ui.rows.begin(), ui.rows.end(), ui.field);
     int index = it == ui.rows.end() ? 0 : int(it - ui.rows.begin());
@@ -203,17 +200,8 @@ void refreshRow() {
     int index = selection(Fields);
     if (index < 0 || index >= int(ui.rows.size()))
         return;
-    int top = int(SendMessageW(control(Fields), LB_GETTOPINDEX, 0, 0));
-    auto s = rowText(ui.field);
-    SendMessageW(control(Fields), WM_SETREDRAW, FALSE, 0);
-    SendMessageW(control(Fields), LB_DELETESTRING, index, 0);
-    SendMessageW(control(Fields), LB_INSERTSTRING, index, LPARAM(s.c_str()));
-    choose(Fields, index);
-    SendMessageW(control(Fields), LB_SETTOPINDEX, top, 0);
-    SendMessageW(control(Fields), WM_SETREDRAW, TRUE, 0);
-    InvalidateRect(control(Fields), nullptr, TRUE);
-}
-void editor() {
+    renameItem(Fields, index, rowText(ui.field));
+}void editor() {
     Sync lock;
     bool visible = ui.page != BindingsPage;
     const auto &s = specs[ui.field];
@@ -228,13 +216,13 @@ void editor() {
     caption(ValueTitle, s.label);
     caption(Value, format(ui.field, v));
     if (s.kind == FrameRate || s.kind == Direction) {
-        empty(Choice, true);
+        empty(Choice);
         bool fps = s.kind == FrameRate;
-        item(Choice, fps ? L"60 FPS" : L"横向", true);
-        item(Choice, fps ? L"120 FPS" : L"竖向", true);
-        choose(Choice, v == (fps ? 120 : 1) ? 1 : 0, true);
+        item(Choice, fps ? L"60 FPS" : L"横向");
+        item(Choice, fps ? L"120 FPS" : L"竖向");
+        choose(Choice, v == (fps ? 120 : 1) ? 1 : 0);
     }
-    SendMessageW(control(ToggleValue), BM_SETCHECK, v ? BST_CHECKED : BST_UNCHECKED, 0);
+    control<ux::ToggleSwitch>(ToggleValue).IsOn(v != 0);
     if (!visible)
         hint(L"拖动调整顺序，或使用上移、下移。");
     else if (s.kind == Color)
@@ -247,8 +235,11 @@ void editor() {
 void listKeys() {
     Sync lock;
     empty(KeyList);
-    for (auto &k : app.draft.keys)
+    for (const auto &k : app.draft.keys) {
         item(KeyList, keyName(k.scan) + L"    " + k.label);
+        selector(KeyList).Items().GetAt(selector(KeyList).Items().Size() - 1)
+            .as<ux::ListViewItem>().Tag(box_value(k.scan));
+    }
     ui.index = std::min(ui.index, int(app.draft.keys.size()) - 1);
     if (ui.index < 0 && !app.draft.keys.empty())
         ui.index = 0;
@@ -269,16 +260,16 @@ void populateSources() {
     std::sort(ui.sources.begin(), ui.sources.end(), [](auto &a, auto &b) {
         return std::filesystem::path(a).filename() < std::filesystem::path(b).filename();
     });
-    empty(Source, true);
-    item(Source, L"默认播放设备（扬声器）", true);
+    empty(Source);
+    item(Source, L"默认播放设备（扬声器）");
     int idx = 0;
     for (size_t i = 0; i < ui.sources.size(); ++i) {
         auto &exe = ui.sources[i];
-        item(Source, std::filesystem::path(exe).filename().wstring() + L"  ·  " + exe, true);
+        item(Source, std::filesystem::path(exe).filename().wstring() + L"  ·  " + exe);
         if (exe == path)
             idx = int(i + 1);
     }
-    choose(Source, idx, true);
+    choose(Source, idx);
 }
 void page() {
     Sync lock;
@@ -289,16 +280,17 @@ void page() {
     show(Source, ui.page == SpectrumPage);
     for (int id : {KeyList, Add, Remove, Up, Down, Label, LabelTitle})
         show(id, keys);
-    show(Fields, !keys);
+    ui.fieldsCard.Visibility(keys ? xaml::Visibility::Collapsed : xaml::Visibility::Visible);
+    ui.keysCard.Visibility(keys ? xaml::Visibility::Visible : xaml::Visibility::Collapsed);
     caption(Bind, L"录入窗口编辑键    " + keyName(app.editScan));
     if (scope) {
-        empty(Scope, true);
-        item(Scope, L"全局样式 · 所有按键", true);
+        empty(Scope);
+        item(Scope, L"全局样式 · 所有按键");
         for (auto &k : app.draft.keys)
-            item(Scope, L"仅此键 · " + keyName(k.scan) + L"  " + k.label, true);
+            item(Scope, L"仅此键 · " + keyName(k.scan) + L"  " + k.label);
         if (!selectedKey(ui.scope))
             ui.scope = -1;
-        choose(Scope, ui.scope + 1, true);
+        choose(Scope, ui.scope + 1);
     }
     if (ui.page == SpectrumPage)
         populateSources();
@@ -322,110 +314,321 @@ void moveKey(int from, int to) {
     app.apply();
     status();
 }
-LRESULT CALLBACK dragList(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR, DWORD_PTR) {
-    if (m == WM_LBUTTONDOWN) {
-        DWORD at = DWORD(SendMessageW(h, LB_ITEMFROMPOINT, 0, l));
-        ui.drag = HIWORD(at) ? -1 : LOWORD(at);
+void finishDrag() {
+    auto list = selector(KeyList);
+    auto &keys = app.draft.keys;
+    if (list.Items().Size() != keys.size())
+        return;
+    auto prior = selectedKey(ui.index);
+    unsigned selectedScan = prior ? prior->scan : 0;
+    std::vector<Key> ordered;
+    ordered.reserve(keys.size());
+    for (const auto &entry : list.Items()) {
+        auto scan = unbox_value<unsigned>(entry.as<ux::ListViewItem>().Tag());
+        auto match = std::find_if(keys.begin(), keys.end(), [scan](const Key &key) { return key.scan == scan; });
+        if (match == keys.end())
+            return;
+        if (scan == selectedScan)
+            ui.index = int(ordered.size());
+        ordered.push_back(*match);
     }
-    if (m == WM_LBUTTONUP && ui.drag >= 0) {
-        DWORD at = DWORD(SendMessageW(h, LB_ITEMFROMPOINT, 0, l));
-        int from = ui.drag;
-        ui.drag = -1;
-        auto result = DefSubclassProc(h, m, w, l);
-        if (!HIWORD(at))
-            moveKey(from, LOWORD(at));
-        return result;
-    }
-    return DefSubclassProc(h, m, w, l);
+    keys = std::move(ordered);
+    ui.scope = -1;
+    listKeys();
+    app.apply();
+    status();
 }
-bool colorPick(unsigned &rgb) {
-    CHOOSECOLORW dialog{sizeof(dialog)};
-    dialog.hwndOwner = ui.win;
-    dialog.lpCustColors = ui.custom;
-    dialog.rgbResult = RGB(rgb >> 16, (rgb >> 8) & 255, rgb & 255);
-    dialog.Flags = CC_RGBINIT | CC_FULLOPEN;
-    if (!ChooseColorW(&dialog))
-        return false;
-    auto c = dialog.rgbResult;
-    rgb = (GetRValue(c) << 16) | (GetGValue(c) << 8) | GetBValue(c);
-    return true;
-}
-void themeCaption() {
+void colorPick(unsigned rgb, std::function<void(unsigned)> apply) {
+    if (ui.dialog)
+        return;
+    ux::ColorPicker picker;
+    picker.IsAlphaEnabled(false);
+    picker.Color({255, uint8_t(rgb >> 16), uint8_t(rgb >> 8), uint8_t(rgb)});
+    ux::ContentDialog dialog;
+    dialog.XamlRoot(ui.root.XamlRoot());
+    dialog.Title(box_value(hstring{L"选择颜色"}));
+    dialog.Content(picker);
+    dialog.PrimaryButtonText(L"应用");
+    dialog.CloseButtonText(L"取消");
+    dialog.DefaultButton(ux::ContentDialogButton::Primary);
+    dialog.PrimaryButtonClick([picker, apply = std::move(apply)](auto &, auto &) {
+        auto c = picker.Color();
+        apply(unsigned(c.R) << 16 | unsigned(c.G) << 8 | unsigned(c.B));
+    });
+    dialog.Closed([](const auto &sender, const auto &) {
+        if (ui.dialog == sender)
+            ui.dialog = nullptr;
+    });
+    ui.dialog = dialog;
+    dialog.ShowAsync();
+}void themeCaption() {
     wchar_t text[32];
     swprintf_s(text, L"主题色  #%06X", app.draft.themeRgb);
     caption(ThemePick, text);
 }
-void createControls() {
-    makeFont();
-    make(ProfileTitle, L"STATIC", L"当前方案");
-    make(Profiles, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL);
-    make(NameTitle, L"STATIC", L"名称");
-    make(Name, L"EDIT", L"", ES_AUTOHSCROLL);
-    SendMessageW(control(Name), EM_SETLIMITTEXT, 64, 0);
-    make(Duplicate, L"BUTTON", L"复制方案");
-    make(Delete, L"BUTTON", L"删除方案");
-    make(Pages, L"LISTBOX", L"", LBS_NOTIFY | LBS_NOINTEGRALHEIGHT);
-    for (auto label : pages)
-        item(Pages, label);
-    make(Heading, L"STATIC", L"");
-    make(Scope, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL);
-    make(Fields, L"LISTBOX", L"", LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | WS_VSCROLL);
-    make(ValueTitle, L"STATIC", L"");
-    make(Value, L"EDIT", L"", ES_AUTOHSCROLL);
-    make(Choice, L"COMBOBOX", L"", CBS_DROPDOWNLIST);
-    make(ToggleValue, L"BUTTON", L"启用", BS_AUTOCHECKBOX);
-    make(Pick, L"BUTTON", L"选择颜色…");
-    make(Inherit, L"BUTTON", L"恢复此项继承");
-    make(Hint, L"STATIC", L"");
-    make(KeyList, L"LISTBOX", L"", LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | WS_VSCROLL);
-    SetWindowSubclass(control(KeyList), dragList, 1, 0);
-    make(Add, L"BUTTON", L"添加按键");
-    make(Remove, L"BUTTON", L"移除按键");
-    make(Up, L"BUTTON", L"上移");
-    make(Down, L"BUTTON", L"下移");
-    make(LabelTitle, L"STATIC", L"显示文字");
-    make(Label, L"EDIT", L"", ES_AUTOHSCROLL);
-    SendMessageW(control(Label), EM_SETLIMITTEXT, 48, 0);
-    make(Bind, L"BUTTON", L"");
-    make(Source, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL);
-    make(ThemePick, L"BUTTON", L"");
-    make(ThemeApply, L"BUTTON", L"应用到全部颜色");
-    themeCaption();
-    make(Trial, L"BUTTON", L"试按区 · 点击后按已配置的键");
-    app.trial = control(Trial);
-    make(Status, L"STATIC", L"");
-    make(Save, L"BUTTON", L"保存");
-    make(Defaults, L"BUTTON", L"恢复默认");
-    make(Close, L"BUTTON", L"关闭");
-    choose(Pages, ui.page);
-    layout();
+void command(int id, Event event);
+void dispatch(int id, Event event, const winrt::Windows::Foundation::IInspectable &sender) {
+    // WinUI 可能在旧窗口关闭后才发送失焦通知。
+    if (ui.root && ui.elements[id - Profiles] == sender)
+        command(id, event);
 }
-void changed(Field f, double v) {
+
+template <typename T>
+T make(int id, const wchar_t *label = L"") {
+    T element;
+    ui.elements[id - Profiles] = element;
+    AutomationProperties::SetAutomationId(element, winrt::to_hstring(id));
+    if (*label)
+        AutomationProperties::SetName(element, label);
+    return element;
+}
+ux::TextBlock text(int id, const wchar_t *label = L"") {
+    auto element = make<ux::TextBlock>(id);
+    element.Text(label);
+    element.TextWrapping(xaml::TextWrapping::Wrap);
+    return element;
+}
+ux::Button button(int id, const wchar_t *label) {
+    auto element = make<ux::Button>(id);
+    element.Content(box_value(hstring{label}));
+    element.Click([id](const auto &sender, const auto &) { dispatch(id, Event::Action, sender); });
+    return element;
+}
+ux::TextBox edit(int id, const wchar_t *label, int maxLength = 0) {
+    auto element = make<ux::TextBox>(id, label);
+    element.MaxLength(maxLength);
+    element.TextChanged([id](const auto &sender, const auto &) { dispatch(id, Event::Text, sender); });
+    if (id == Value)
+        element.LostFocus([id](const auto &sender, const auto &) { dispatch(id, Event::LostFocus, sender); });
+    return element;
+}
+ux::ComboBox combo(int id, const wchar_t *label) {
+    auto element = make<ux::ComboBox>(id, label);
+    element.HorizontalAlignment(xaml::HorizontalAlignment::Stretch);
+    element.SelectionChanged([id](const auto &sender, const auto &) { dispatch(id, Event::Selection, sender); });
+    if (id == Source)
+        element.DropDownOpened([id](const auto &sender, const auto &) { dispatch(id, Event::DropDown, sender); });
+    return element;
+}
+ux::ListView list(int id, const wchar_t *label) {
+    auto element = make<ux::ListView>(id, label);
+    element.SelectionChanged([id](const auto &sender, const auto &) { dispatch(id, Event::Selection, sender); });
+    return element;
+}
+ux::StackPanel stack(double spacing, bool horizontal = false) {
+    ux::StackPanel panel;
+    panel.Spacing(spacing);
+    if (horizontal)
+        panel.Orientation(ux::Orientation::Horizontal);
+    return panel;
+}
+void children(const ux::Panel &panel, std::initializer_list<xaml::UIElement> items) {
+    for (const auto &item : items)
+        panel.Children().Append(item);
+}
+xaml::Style style(const wchar_t *key) {
+    return runtime.application.Resources().Lookup(box_value(hstring{key})).as<xaml::Style>();
+}
+xaml::Media::Brush brush(const wchar_t *key) {
+    return runtime.application.Resources().Lookup(box_value(hstring{key})).as<xaml::Media::Brush>();
+}
+ux::Border card(const xaml::UIElement &child) {
+    ux::Border border;
+    border.Background(brush(L"CardBackgroundFillColorDefaultBrush"));
+    border.BorderBrush(brush(L"CardStrokeColorDefaultBrush"));
+    border.BorderThickness({1, 1, 1, 1});
+    border.CornerRadius({8, 8, 8, 8});
+    border.Padding({16, 12, 16, 12});
+    border.Child(child);
+    return border;
+}
+void column(const ux::Grid &grid, double width, xaml::GridUnitType unit) {
+    ux::ColumnDefinition definition;
+    definition.Width({width, unit});
+    grid.ColumnDefinitions().Append(definition);
+}
+void row(const ux::Grid &grid, xaml::GridUnitType unit) {
+    ux::RowDefinition definition;
+    definition.Height({1, unit});
+    grid.RowDefinitions().Append(definition);
+}
+void place(const ux::Grid &grid, const xaml::FrameworkElement &element, int r, int c = 0) {
+    ux::Grid::SetRow(element, r);
+    ux::Grid::SetColumn(element, c);
+    grid.Children().Append(element);
+}
+void createControls() {
+    using enum xaml::GridUnitType;
+    ui.root = ux::Grid();
+    ui.root.TabFocusNavigation(uiInput::KeyboardNavigationMode::Cycle);
+    ui.root.Background(brush(L"SolidBackgroundFillColorBaseBrush"));
+    row(ui.root, Auto);
+    row(ui.root, Star);
+    row(ui.root, Auto);
+
+    auto profiles = combo(Profiles, L"当前方案");
+    profiles.MinWidth(145);
+    auto profile = stack(4);
+    children(profile, {text(ProfileTitle, L"当前方案"), profiles});
+    auto name = stack(4);
+    children(name, {text(NameTitle, L"方案名称"), edit(Name, L"方案名称", 64)});
+    ux::Grid header;
+    header.ColumnSpacing(12);
+    column(header, 1, Auto);
+    column(header, 1, Star);
+    column(header, 1, Auto);
+    place(header, profile, 0, 0);
+    place(header, name, 0, 1);
+    auto profileActions = stack(8, true);
+    profileActions.VerticalAlignment(xaml::VerticalAlignment::Bottom);
+    children(profileActions, {button(Duplicate, L"复制方案"), button(Delete, L"删除方案")});
+    place(header, profileActions, 0, 2);
+    auto headerCard = card(header);
+    headerCard.Margin({20, 16, 20, 12});
+    place(ui.root, headerCard, 0);
+
+    auto navigation = make<ux::NavigationView>(Pages, L"设置分类");
+    navigation.IsSettingsVisible(false);
+    navigation.IsBackButtonVisible(ux::NavigationViewBackButtonVisible::Collapsed);
+    navigation.IsPaneToggleButtonVisible(false);
+    navigation.PaneDisplayMode(ux::NavigationViewPaneDisplayMode::Left);
+    navigation.OpenPaneLength(156);
+    navigation.IsPaneOpen(true);
+    const wchar_t *glyphs[] = {L"\uE740", L"\uE765", L"\uE8D2", L"\uE8D6",
+                              L"\uE7B8", L"\uE8F1", L"\uE767", L"\uE945"};
+    for (int i = 0; i < int(std::size(pages)); ++i) {
+        ux::NavigationViewItem navItem;
+        ux::FontIcon icon;
+        icon.FontFamily(xaml::Media::FontFamily(L"Segoe Fluent Icons"));
+        icon.Glyph(glyphs[i]);
+        navItem.Icon(icon);
+        navItem.Tag(box_value(i));
+        navItem.Content(box_value(hstring{pages[i]}));
+        navigation.MenuItems().Append(navItem);
+    }
+    navigation.SelectedItem(navigation.MenuItems().GetAt(ui.page));
+    navigation.SelectionChanged([](const ux::NavigationView &sender, const ux::NavigationViewSelectionChangedEventArgs &args) {
+        if (!ui.root || ui.sync || ui.elements[Pages - Profiles] != sender)
+            return;
+        if (auto item = args.SelectedItem().try_as<ux::NavigationViewItem>()) {
+            ui.page = unbox_value<int>(item.Tag());
+            app.recording = 0;
+            page();
+        }
+    });
+
+    ux::Grid pane;
+    pane.Margin({16, 2, 20, 12});
+    pane.RowSpacing(8);
+    row(pane, Auto);
+    row(pane, Auto);
+    row(pane, Star);
+    row(pane, Auto);
+    auto heading = text(Heading);
+    heading.Style(style(L"TitleTextBlockStyle"));
+    place(pane, heading, 0);
+
+    auto options = stack(8);
+    children(options, {combo(Scope, L"编辑范围"), button(Bind, L"录入窗口编辑键"),
+                       combo(Source, L"采集来源")});
+    place(pane, options, 1);
+
+    auto fields = list(Fields, L"属性");
+    auto keys = list(KeyList, L"按键");
+    keys.CanDragItems(true);
+    keys.CanReorderItems(true);
+    keys.AllowDrop(true);
+    keys.DragItemsStarting([](const auto &sender, const auto &) {
+        if (ui.root && ui.elements[KeyList - Profiles] == sender)
+            ui.sync = true;
+    });
+    keys.DragItemsCompleted([](const auto &sender, const auto &) {
+        if (ui.root && ui.elements[KeyList - Profiles] == sender) {
+            ui.sync = false;
+            finishDrag();
+        }
+    });
+    ui.fieldsCard = card(fields);
+    place(pane, ui.fieldsCard, 2);
+
+    ux::Grid bindings;
+    bindings.ColumnSpacing(12);
+    column(bindings, 1, Star);
+    column(bindings, 1, Auto);
+    auto keyActions = stack(8);
+    children(keyActions, {button(Add, L"添加按键"), button(Remove, L"移除按键"),
+                          button(Up, L"上移"), button(Down, L"下移")});
+    place(bindings, keys, 0, 0);
+    place(bindings, keyActions, 0, 1);
+    ui.keysCard = card(bindings);
+    place(pane, ui.keysCard, 2);
+
+    auto property = stack(6);
+    children(property, {text(ValueTitle), edit(Value, L"属性值"), combo(Choice, L"属性选项")});
+    auto toggle = make<ux::ToggleSwitch>(ToggleValue, L"启用属性");
+    toggle.OnContent(box_value(hstring{L"开启"}));
+    toggle.OffContent(box_value(hstring{L"关闭"}));
+    toggle.Toggled([](const auto &sender, const auto &) { dispatch(ToggleValue, Event::Action, sender); });
+    children(property, {toggle, text(LabelTitle, L"显示文字"), edit(Label, L"显示文字", 48)});
+    auto propertyActions = stack(8, true);
+    children(propertyActions, {button(Pick, L"选择颜色…"), button(Inherit, L"恢复此项继承")});
+    auto hint = text(Hint);
+    hint.Style(style(L"CaptionTextBlockStyle"));
+    children(property, {propertyActions, hint});
+    place(pane, card(property), 3);
+    navigation.Content(pane);
+    auto themeActions = stack(4);
+    themeActions.Margin({12, 0, 8, 0});
+    children(themeActions, {button(ThemePick, L"主题色"), button(ThemeApply, L"应用到全部颜色")});
+    navigation.PaneFooter(themeActions);
+    place(ui.root, navigation, 1);
+
+    ux::Grid footer;
+    footer.ColumnSpacing(12);
+    column(footer, 1, Star);
+    column(footer, 1, Auto);
+    auto activity = stack(4);
+    auto trial = button(Trial, L"试按区 · 点击后按已配置的键");
+    auto state = text(Status);
+    state.Style(style(L"CaptionTextBlockStyle"));
+    children(activity, {trial, state});
+    place(footer, activity, 0);
+    auto actions = stack(8, true);
+    actions.VerticalAlignment(xaml::VerticalAlignment::Center);
+    auto save = button(Save, L"保存");
+    save.Style(style(L"AccentButtonStyle"));
+    children(actions, {button(Defaults, L"恢复默认"), button(Close, L"关闭"), save});
+    place(footer, actions, 0, 1);
+    auto footerCard = card(footer);
+    footerCard.Margin({20, 0, 20, 16});
+    place(ui.root, footerCard, 2);
+
+    ui.root.KeyDown([](auto &, const uiInput::KeyRoutedEventArgs &args) {
+        if (args.Key() == winrt::Windows::System::VirtualKey::Escape && !app.recording && !ui.dialog) {
+            args.Handled(true);
+            PostMessageW(app.settings, WM_CLOSE, 0, 0);
+        }
+    });
+    themeCaption();
+}void changed(Field f, double v) {
     setValue(f, v);
     app.apply(f == X || f == Y || f == Width || f == Height);
     refreshRow();
     status();
     enable(Inherit, overrideKey() && overrideKey()->overrides.contains(f));
 }
-void command(int id, int event) {
+void command(int id, Event event) {
     if (ui.sync)
-        return;
-    if (id == Pages && event == LBN_SELCHANGE) {
-        ui.page = selection(Pages);
-        app.recording = 0;
-        page();
+        return;    if (id == Profiles && event == Event::Selection) {
+        app.select(unsigned(selection(Profiles)), false);
         return;
     }
-    if (id == Profiles && event == CBN_SELCHANGE) {
-        app.select(unsigned(selection(Profiles, true)), false);
-        return;
-    }
-    if (id == Name && event == EN_CHANGE) {
+    if (id == Name && event == Event::Text) {
         app.draft.name = content(Name);
         status();
         return;
     }
-    if (id == Fields && event == LBN_SELCHANGE) {
+    if (id == Fields && event == Event::Selection) {
         int i = selection(Fields);
         if (i >= 0) {
             ui.field = ui.rows[i];
@@ -433,13 +636,13 @@ void command(int id, int event) {
         }
         return;
     }
-    if (id == Scope && event == CBN_SELCHANGE) {
-        ui.scope = selection(Scope, true) - 1;
+    if (id == Scope && event == Event::Selection) {
+        ui.scope = selection(Scope) - 1;
         rows();
         editor();
         return;
     }
-    if (id == Value && event == EN_CHANGE) {
+    if (id == Value && event == Event::Text) {
         double v;
         if (parse(ui.field, content(Value), v)) {
             changed(ui.field, v);
@@ -448,63 +651,61 @@ void command(int id, int event) {
             hint(L"请输入有效值。有效范围见此项说明。");
         return;
     }
-    if (id == Value && event == EN_KILLFOCUS) {
+    if (id == Value && event == Event::LostFocus) {
         editor();
         return;
     }
-    if (id == ToggleValue && event == BN_CLICKED) {
-        changed(ui.field, SendMessageW(control(id), BM_GETCHECK, 0, 0) == BST_CHECKED);
+    if (id == ToggleValue && event == Event::Action) {
+        changed(ui.field, control<ux::ToggleSwitch>(id).IsOn());
         return;
     }
-    if (id == Choice && event == CBN_SELCHANGE) {
-        int index = selection(Choice, true);
+    if (id == Choice && event == Event::Selection) {
+        int index = selection(Choice);
         if (index >= 0)
             changed(ui.field, ui.field == Fps ? (index == 0 ? 60 : 120) : index);
         return;
     }
-    if (id == Source && event == CBN_SELCHANGE) {
-        int i = selection(Source, true);
+    if (id == Source && event == Event::Selection) {
+        int i = selection(Source);
         app.draft.source = i > 0 ? ui.sources[i - 1] : L"";
         app.apply();
         status();
         return;
     }
-    if (id == Source && event == CBN_DROPDOWN) {
+    if (id == Source && event == Event::DropDown) {
         populateSources();
         return;
     }
-    if (id == KeyList && event == LBN_SELCHANGE) {
+    if (id == KeyList && event == Event::Selection) {
         ui.index = selection(KeyList);
         Sync lock;
         auto k = selectedKey(ui.index);
         caption(Label, k ? k->label : L"");
+        enable(Label, k);
+        enable(Remove, k);
         enable(Up, ui.index > 0);
         enable(Down, k && ui.index + 1 < int(app.draft.keys.size()));
         return;
     }
-    if (id == Label && event == EN_CHANGE) {
+    if (id == Label && event == Event::Text) {
         if (auto k = selectedKey(ui.index)) {
             k->label = content(Label);
             Sync lock;
             auto label = keyName(k->scan) + L"    " + k->label;
-            SendMessageW(control(KeyList), LB_DELETESTRING, ui.index, 0);
-            SendMessageW(control(KeyList), LB_INSERTSTRING, ui.index, LPARAM(label.c_str()));
-            choose(KeyList, ui.index);
-            app.apply(false, true);
+            renameItem(KeyList, ui.index, label);            app.apply(false, true);
             status();
         }
         return;
     }
-    if (event != BN_CLICKED)
+    if (event != Event::Action)
         return;
     switch (id) {
     case Pick: {
         unsigned c = unsigned(value(ui.field)), rgb = c >> 8;
-        if (colorPick(rgb)) {
-            changed(ui.field, double(rgb << 8 | (c & 255)));
+        colorPick(rgb, [c](unsigned selected) {
+            changed(ui.field, double(selected << 8 | (c & 255)));
             editor();
-        }
-        break;
+        });        break;
     }
     case Inherit:
         if (auto k = overrideKey()) {
@@ -516,24 +717,23 @@ void command(int id, int event) {
         }
         break;
     case ThemePick:
-        if (colorPick(app.draft.themeRgb)) {
+        colorPick(app.draft.themeRgb, [](unsigned rgb) {
+            app.draft.themeRgb = rgb;
             themeCaption();
             status();
-        }
-        break;
+        });        break;
     case ThemeApply:
         theme(app.draft, app.draft.themeRgb);
         page();
         app.apply();
         break;
     case Trial:
-        SetFocus(app.trial);
+        focusSettings(SettingsFocus::Preview);
         break;
     case Add:
     case Bind:
         app.recording = id == Add ? 1 : 2;
         hint(L"请按一下目标键，点击其他页面可取消。");
-        SetFocus(ui.win);
         break;
     case Up:
         moveKey(ui.index, ui.index - 1);
@@ -555,8 +755,7 @@ void command(int id, int event) {
         app.pendingDelete = false;
         app.draft.name = app.unique(app.draft.name + L" 副本");
         app.refreshSettings();
-        SetFocus(control(Name));
-        SendMessageW(control(Name), EM_SETSEL, 0, -1);
+        focusSettings(SettingsFocus::Name);
         break;
     case Delete:
         app.pendingDelete = !app.pendingDelete;
@@ -577,7 +776,7 @@ void command(int id, int event) {
         app.save();
         break;
     case Close:
-        app.closeSettings();
+        PostMessageW(app.settings, WM_CLOSE, 0, 0);
         break;
     }
 }
@@ -622,13 +821,13 @@ void App::recorded(unsigned scan) {
     hint(L"已添加，可修改显示文字。");
 }
 void App::refreshSettings() {
-    if (!settings || !ui.win)
+    if (!settings || !ui.root)
         return;
     Sync lock;
-    empty(Profiles, true);
+    empty(Profiles);
     for (auto &p : saved.profiles)
-        item(Profiles, p.name, true);
-    choose(Profiles, selected, true);
+        item(Profiles, p.name);
+    choose(Profiles, selected);
     caption(Name, draft.name);
     enable(Delete, selected >= builtinCount && !copy);
     caption(Delete, pendingDelete ? L"撤销删除" : L"删除方案");
@@ -644,90 +843,191 @@ void App::updateGeometryFields() {
     }
     status();
 }
-void App::openSettings() {
+namespace {
+void startXaml(const wchar_t *&stage) {
+    if (runtime.manager && runtime.application.Resources())
+        return;
+    winrt::check_hresult(WindowsAppRuntime_EnsureIsLoaded());
+    stage = L"创建 WinUI 调度队列";
+    if (!runtime.queue)
+        runtime.queue = DispatcherQueueController::CreateOnCurrentThread();
+    stage = L"创建 WinUI 应用对象";
+    if (!runtime.application)
+        runtime.application = winrt::make<SettingsApplication>();
+    stage = L"初始化 XAML Islands";
+    if (!runtime.manager)
+        runtime.manager = xaml::Hosting::WindowsXamlManager::InitializeForCurrentThread();
+    stage = L"加载 WinUI 主题资源";
+    xaml::ResourceDictionary resources;
+    resources.MergedDictionaries().Append(ux::XamlControlsResources());
+    runtime.application.Resources(resources);
+}
+void resizeIsland(HWND host) {
+    if (!ui.island)
+        return;
+    RECT bounds{};
+    GetClientRect(host, &bounds);
+    ui.island.SiteBridge().MoveAndResize({0, 0, bounds.right, bounds.bottom});
+}
+void releaseSettingsView() {
+    if (ui.dialog) {
+        ui.dialog.Hide();
+        ui.dialog = nullptr;
+    }
+    if (ui.island) {
+        ui.island.Close();
+        ui.island = nullptr;
+    }
+    ui.root = nullptr;
+    ui.fieldsCard = nullptr;
+    ui.keysCard = nullptr;
+    ui.elements.fill(nullptr);
+}
+LRESULT CALLBACK settingsProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    switch (m) {
+    case WM_SIZE:
+        if (w != SIZE_MINIMIZED)
+            resizeIsland(h);
+        return 0;
+    case WM_SETFOCUS:
+        if (ui.island) {
+            ui.island.NavigateFocus(xaml::Hosting::XamlSourceFocusNavigationRequest(
+                xaml::Hosting::XamlSourceFocusNavigationReason::Restore));
+        }
+        return 0;
+    case WM_GETMINMAXINFO: {
+        auto mm = reinterpret_cast<MINMAXINFO *>(l);
+        UINT dpi = GetDpiForWindow(h);
+        mm->ptMinTrackSize = {MulDiv(752, dpi, 96), MulDiv(630, dpi, 96)};
+        return 0;
+    }
+    case WM_DPICHANGED: {
+        auto bounds = reinterpret_cast<RECT *>(l);
+        SetWindowPos(h, nullptr, bounds->left, bounds->top, bounds->right - bounds->left, bounds->bottom - bounds->top,
+                     SWP_NOZORDER | SWP_NOACTIVATE);
+        return 0;
+    }
+    case WM_CLOSE:
+        app.closeSettings();
+        return 0;
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+}
+bool settingsTyping() {
+    if (!ui.root || !ui.root.XamlRoot())
+        return false;
+    return uiInput::FocusManager::GetFocusedElement(ui.root.XamlRoot()).try_as<ux::TextBox>() != nullptr;
+}
+void focusSettings(SettingsFocus target) {
+    const auto child = winrt::Microsoft::UI::GetWindowFromWindowId(ui.island.SiteBridge().WindowId());
+    if (GetFocus() != child && !IsChild(child, GetFocus()))
+        SetFocus(child);
+    if (target == SettingsFocus::Name) {
+        auto name = control<ux::TextBox>(Name);
+        name.Focus(xaml::FocusState::Programmatic);
+        name.SelectAll();
+    } else
+        control<ux::Button>(Trial).Focus(xaml::FocusState::Programmatic);
+}
+bool translateSettingsMessage(MSG &message) {
+    return runtime.queue && ContentPreTranslateMessage(&message);
+}
+void shutdownSettings() {
+    releaseSettingsView();
+    if (runtime.manager) {
+        runtime.manager.Close();
+        runtime.manager = nullptr;
+    }
+    if (runtime.queue) {
+        runtime.queue.ShutdownQueue();
+        runtime.queue = nullptr;
+    }
+    runtime.application = nullptr;
+}
+bool App::openSettings(Str &error) {
     if (settings) {
         ShowWindow(settings, SW_RESTORE);
         SetForegroundWindow(settings);
-        return;
+        return true;
     }
-    clearBar();
-    ui.restoreHidden = !visible;
-    if (!visible)
-        visibility();
-    ui.page = 0;
-    ui.field = X;
-    ui.scope = -1;
-    ui.index = 0;
-    settings = CreateWindowExW(WS_EX_APPWINDOW | WS_EX_CONTROLPARENT, L"MusePiano.Settings",
-                               L"MusePiano 设置", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT,
-                               CW_USEDEFAULT, 780, 600, nullptr, nullptr, instance, nullptr);
-    if (!settings)
-        return;
-    UINT dpi = GetDpiForWindow(settings);
-    RECT client{0, 0, MulDiv(750, dpi, 96), MulDiv(530, dpi, 96)};
-    AdjustWindowRectExForDpi(&client, DWORD(GetWindowLongPtrW(settings, GWL_STYLE)), FALSE,
-                             WS_EX_APPWINDOW | WS_EX_CONTROLPARENT, dpi);
-    SetWindowPos(settings, nullptr, 0, 0, client.right - client.left, client.bottom - client.top,
-                 SWP_NOMOVE | SWP_NOZORDER);
-    refreshSettings();
-    ShowWindow(settings, SW_SHOW);
-    SetForegroundWindow(settings);
+    const wchar_t *stage = L"初始化 WinUI";
+    try {
+        startXaml(stage);
+        stage = L"创建设置窗口";
+        WNDCLASSW wc{};
+        wc.lpfnWndProc = settingsProc;
+        wc.hInstance = instance;
+        wc.hIcon = LoadIconW(instance, MAKEINTRESOURCEW(1));
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.lpszClassName = settingsClass;
+        if (!RegisterClassW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS)
+            winrt::throw_last_error();
+        ui.page = WindowPage;
+        ui.field = X;
+        ui.scope = -1;
+        ui.index = 0;
+        constexpr DWORD styles = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
+        constexpr DWORD extended = WS_EX_APPWINDOW;
+        settings = CreateWindowExW(extended, settingsClass, L"MusePiano 设置", styles, CW_USEDEFAULT, CW_USEDEFAULT,
+                                   900, 700, nullptr, nullptr, instance, nullptr);
+        winrt::check_bool(settings != nullptr);
+        const auto dpi = GetDpiForWindow(settings);
+        RECT client{0, 0, MulDiv(866, dpi, 96), MulDiv(650, dpi, 96)};
+        AdjustWindowRectExForDpi(&client, styles, FALSE, extended, dpi);
+        SetWindowPos(settings, nullptr, 0, 0, client.right - client.left, client.bottom - client.top,
+                     SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+
+        Sync lock;
+        stage = L"创建设置界面";
+        createControls();
+        stage = L"加载设置界面";
+        ui.island = xaml::Hosting::DesktopWindowXamlSource();
+        ui.island.Initialize(winrt::Microsoft::UI::GetWindowIdFromWindow(settings));
+        ui.island.Content(ui.root);
+        resizeIsland(settings);
+        ui.island.SiteBridge().Show();
+        refreshSettings();
+
+        auto titleTheme = [](const xaml::FrameworkElement &sender, const auto &) {
+            if (!app.settings || sender != ui.root)
+                return;
+            BOOL dark = sender.ActualTheme() == xaml::ElementTheme::Dark;
+            DwmSetWindowAttribute(app.settings, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
+        };
+        ui.root.ActualThemeChanged(titleTheme);
+        titleTheme(ui.root, nullptr);
+        ui.restoreHidden = !visible;
+        clearBar();
+        if (!visible)
+            visibility();
+        ShowWindow(settings, SW_SHOW);
+        SetForegroundWindow(settings);
+        ui.root.UpdateLayout();
+        control<ux::NavigationView>(Pages).MenuItems().GetAt(ui.page)
+            .as<ux::NavigationViewItem>().Focus(xaml::FocusState::Programmatic);
+        return true;
+    } catch (const winrt::hresult_error &failure) {
+        releaseSettingsView();
+        if (settings) {
+            DestroyWindow(settings);
+            settings = nullptr;
+        }
+        error = Str(stage) + L"失败。 " + Str(failure.message());
+        return false;
+    }
 }
 void App::closeSettings() {
     if (!settings)
         return;
+    Sync lock;
+    releaseSettingsView();
     DestroyWindow(settings);
     settings = nullptr;
-    trial = nullptr;
     reset();
     clearBar();
     if (ui.restoreHidden && visible)
         visibility();
     apply(true, true);
-}
-LRESULT CALLBACK settingsProc(HWND h, UINT m, WPARAM w, LPARAM l) {
-    switch (m) {
-    case WM_CREATE:
-        ui.win = h;
-        createControls();
-        return 0;
-    case WM_SIZE:
-        layout();
-        return 0;
-    case WM_GETMINMAXINFO: {
-        auto mm = reinterpret_cast<MINMAXINFO *>(l);
-        UINT d = GetDpiForWindow(h);
-        mm->ptMinTrackSize = {MulDiv(690, d, 96), MulDiv(520, d, 96)};
-        return 0;
-    }
-    case WM_DPICHANGED: {
-        auto r = reinterpret_cast<RECT *>(l);
-        SetWindowPos(h, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER);
-        makeFont();
-        EnumChildWindows(
-            h,
-            [](HWND child, LPARAM font) -> BOOL {
-                SendMessageW(child, WM_SETFONT, font, TRUE);
-                return TRUE;
-            },
-            LPARAM(ui.font));
-        layout();
-        return 0;
-    }
-    case WM_COMMAND:
-        command(LOWORD(w), HIWORD(w));
-        return 0;
-    case WM_CLOSE:
-        app.closeSettings();
-        return 0;
-    case WM_DESTROY:
-        ui.win = nullptr;
-        if (ui.font) {
-            DeleteObject(ui.font);
-            ui.font = nullptr;
-        }
-        return 0;
-    }
-    return DefWindowProcW(h, m, w, l);
 }
 }

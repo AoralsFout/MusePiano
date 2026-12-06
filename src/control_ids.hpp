@@ -34,6 +34,7 @@ enum Id {
     Status,
     ValueTitle,
     ProfileTitle,
-    NameTitle
+    NameTitle,
+    ControlCount
 };
 }

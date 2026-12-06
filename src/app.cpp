@@ -1,4 +1,5 @@
 #include "app.hpp"
+#include <roapi.h>
 #include <windowsx.h>
 #include <shellscalingapi.h>
 #include <strsafe.h>
@@ -247,9 +248,7 @@ void keyboardPacket(const RAWINPUT &data, UINT bytes, HWND foreground) {
         app.recorded(scan);
         return;
     }
-    wchar_t focusClass[48]{};
-    bool typing = inSettings && down && GetClassNameW(GetFocus(), focusClass, 48) &&
-                  _wcsicmp(focusClass, L"Edit") == 0;
+    bool typing = inSettings && down && settingsTyping();
     if (scan == app.editScan) {
         RECT overlayRect{}, settingsRect{};
         POINT cursor{};
@@ -420,18 +419,21 @@ LRESULT CALLBACK overlayProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             app.select(id - ProfileMenu, true);
         else if (id == ShowHide)
             app.visibility();
-        else if (id == OpenSettings)
-            app.openSettings();
+        else if (id == OpenSettings) {
+            Str error;
+            if (!app.openSettings(error))
+                app.notify(error);
+        }
         else if (id == Exit)
-            DestroyWindow(h);
+            SendMessageW(h, WM_CLOSE, 0, 0);
         return 0;
     }
     case WM_CLOSE:
+        app.closeSettings();
         DestroyWindow(h);
         return 0;
     case WM_DESTROY:
         Shell_NotifyIconW(NIM_DELETE, &app.tray);
-        app.running = false;
         PostQuitMessage(0);
         return 0;
     }
@@ -490,14 +492,17 @@ int run(HINSTANCE instance) {
         CloseHandle(singleton);
         return 0;
     }
-    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    if (FAILED(RoInitialize(RO_INIT_SINGLETHREADED))) {
+        if (singleton)
+            CloseHandle(singleton);
+        return 1;
+    }
     INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_STANDARD_CLASSES | ICC_WIN95_CLASSES};
     InitCommonControlsEx(&controls);
     Str error;
     readStore(app.saved, app.file, error);
     app.reset();
     registerClass(OverlayClass, overlayProc, nullptr);
-    registerClass(L"MusePiano.Settings", settingsProc, GetSysColorBrush(COLOR_BTNFACE));
     registerClass(L"MusePiano.Layout", barProc, GetSysColorBrush(COLOR_BTNFACE));
     NONCLIENTMETRICSW metrics{sizeof(metrics)};
     SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(metrics), &metrics, 0);
@@ -539,12 +544,7 @@ int run(HINSTANCE instance) {
                 app.running = false;
                 break;
             }
-            if (app.settings && msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE && !app.recording &&
-                GetAncestor(msg.hwnd, GA_ROOT) == app.settings) {
-                app.closeSettings();
-                continue;
-            }
-            if (app.settings && IsDialogMessageW(app.settings, &msg))
+            if (translateSettingsMessage(msg))
                 continue;
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
@@ -569,13 +569,14 @@ int run(HINSTANCE instance) {
         MsgWaitForMultipleObjectsEx(count, count ? &timer : nullptr, timeout, QS_ALLINPUT,
                                     MWMO_INPUTAVAILABLE);
     }
+    shutdownSettings();
     app.audio.configure(false, {});
     if (timer)
         CloseHandle(timer);
     if (singleton)
         CloseHandle(singleton);
     DeleteObject(app.font);
-    CoUninitialize();
+    RoUninitialize();
     return 0;
 }
 }
