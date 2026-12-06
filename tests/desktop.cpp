@@ -1,0 +1,345 @@
+#include "app.hpp"
+#include "control_ids.hpp"
+#include <psapi.h>
+#include <iostream>
+#include <stdexcept>
+#include <fstream>
+#include <mmsystem.h>
+#include <numbers>
+
+using namespace piano;
+using namespace piano::controls;
+namespace piano {
+struct RenderProbe {
+    static size_t notes(const Renderer &r) { return r.strokes.size(); }
+    static bool held(const Renderer &r, unsigned scan) {
+        auto it = r.lanes.find(scan);
+        return it != r.lanes.end() && it->second.down;
+    }
+    static BYTE alpha(Renderer &r, int x, int y) { return r.pixels[(size_t(y) * r.width + x) * 4 + 3]; }
+    static void snapshot(Renderer &r, const wchar_t *name) {
+        wchar_t path[MAX_PATH]{};
+        if (!GetEnvironmentVariableW(L"MUSEPIANO_CAPTURE_DIR", path, MAX_PATH))
+            return;
+        std::filesystem::create_directories(path);
+        std::ofstream out(std::filesystem::path(path) / name, std::ios::binary);
+        BITMAPFILEHEADER fh{0x4d42, DWORD(54 + 4 * r.width * r.height), 0, 0, 54};
+        BITMAPINFOHEADER bh{40, r.width, -r.height, 1, 32, BI_RGB};
+        out.write(reinterpret_cast<char *>(&fh), sizeof(fh));
+        out.write(reinterpret_cast<char *>(&bh), sizeof(bh));
+        out.write(reinterpret_cast<char *>(r.pixels), r.width * r.height * 4);
+    }
+};
+}
+static void require(bool ok, const char *label) {
+    if (!ok)
+        throw std::runtime_error(label);
+}
+static HWND waitWindow(const wchar_t *cls, DWORD pid) {
+    for (int i = 0; i < 250; ++i) {
+        HWND found = FindWindowW(cls, nullptr);
+        DWORD owner = 0;
+        if (found && GetWindowThreadProcessId(found, &owner) && owner == pid)
+            return found;
+        Sleep(20);
+    }
+    return nullptr;
+}
+static void press(HWND window, int id) {
+    SendMessageW(window, WM_COMMAND, MAKEWPARAM(id, BN_CLICKED), LPARAM(GetDlgItem(window, id)));
+}
+static void selectList(HWND window, int id, int item) {
+    HWND list = GetDlgItem(window, id);
+    SendMessageW(list, LB_SETCURSEL, item, 0);
+    SendMessageW(window, WM_COMMAND, MAKEWPARAM(id, LBN_SELCHANGE), LPARAM(list));
+}
+static void setText(HWND window, int id, const wchar_t *value) {
+    SendMessageW(GetDlgItem(window, id), WM_SETTEXT, 0, LPARAM(value));
+}
+static unsigned long long ticks(HANDLE proc) {
+    FILETIME c, e, k, u;
+    GetProcessTimes(proc, &c, &e, &k, &u);
+    auto value = [](FILETIME t) {
+        return (static_cast<unsigned long long>(t.dwHighDateTime) << 32) | t.dwLowDateTime;
+    };
+    return value(k) + value(u);
+}
+static void renderChecks() {
+    WNDCLASSW wc{};
+    wc.lpszClassName = L"MusePiano.RenderCheck";
+    wc.lpfnWndProc = DefWindowProcW;
+    wc.hInstance = GetModuleHandleW(nullptr);
+    RegisterClassW(&wc);
+    HWND h = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW, wc.lpszClassName, L"", WS_POPUP, 0, 0, 480,
+                             260, nullptr, nullptr, wc.hInstance, nullptr);
+    require(h != nullptr, "render window");
+    Audio audio;
+    Renderer renderer;
+    auto p = preset(false);
+    require(!renderer.draw(h, p, audio, false, 1) && renderer.painted, "static layered surface");
+    require(RenderProbe::alpha(renderer, 0, 0) == 0 && RenderProbe::alpha(renderer, 150, 235) > 100,
+            "transparent desktop and visible keycaps");
+    renderer.input(p, 0x33, true, 1.1);
+    require(!renderer.draw(h, p, audio, false, 1.15), "unconfigured input");
+    renderer.input(p, 0x20, true, 2);
+    renderer.input(p, 0x21, true, 2.01);
+    renderer.input(p, 0x20, true, 2.1);
+    require(renderer.draw(h, p, audio, false, 2.2), "held notes");
+    require(RenderProbe::alpha(renderer, 150, 193) > 100 && RenderProbe::alpha(renderer, 270, 193) == 0,
+            "visible notes only in pressed lanes");
+    RenderProbe::snapshot(renderer, L"simple.bmp");
+    require(!renderer.draw(h, p, audio, false, 20), "idle after full height");
+    renderer.input(p, 0x20, false, 20.1);
+    renderer.input(p, 0x21, false, 20.2);
+    require(renderer.draw(h, p, audio, false, 20.3), "released tails");
+    require(!renderer.draw(h, p, audio, false, 30), "retired tails");
+    p = preset(true);
+    for (Field f : {Bars, Flame, Burst, Glow, Wave, KeyBreath, KeySheen})
+        p.values[f] = 1;
+    for (auto &k : p.keys)
+        renderer.input(p, k.scan, true, 40);
+    double start = seconds();
+    for (int i = 0; i < 240; ++i) {
+        if (i == 120)
+            p.values[Reverse] = 1;
+        renderer.draw(h, p, audio, false, 40. + i / 120.);
+        require(renderer.painted, "effect frame");
+        if (i == 35)
+            RenderProbe::snapshot(renderer, L"effects.bmp");
+        if (i == 150)
+            require(RenderProbe::alpha(renderer, 150, 185) > 0 && RenderProbe::alpha(renderer, 0, 185) == 0,
+                    "inverted lane");
+    }
+    std::cout << "480x260, 4 held keys, all effects: " << (seconds() - start) * 1000 / 240
+              << " ms/frame (render + layered update)\n";
+    DestroyWindow(h);
+}
+static void audioChecks(const Str &silentProgram) {
+    wchar_t current[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, current, MAX_PATH);
+    // 低电平的短参考音用于确认真实回环链路及进程隔离，仅在显式测试时播放。
+    constexpr unsigned frames = 48000;
+    std::vector<BYTE> wav(44 + frames * 2);
+    auto tag = [&](int pos, const char *v) { memcpy(&wav[pos], v, 4); };
+    auto dword = [&](int pos, DWORD v) { memcpy(&wav[pos], &v, 4); };
+    auto word = [&](int pos, WORD v) { memcpy(&wav[pos], &v, 2); };
+    tag(0, "RIFF");
+    dword(4, DWORD(wav.size() - 8));
+    tag(8, "WAVE");
+    tag(12, "fmt ");
+    dword(16, 16);
+    word(20, 1);
+    word(22, 1);
+    dword(24, 48000);
+    dword(28, 96000);
+    word(32, 2);
+    word(34, 16);
+    tag(36, "data");
+    dword(40, frames * 2);
+    for (unsigned i = 0; i < frames; ++i) {
+        short x = short(75 * std::sin(i * 2 * std::numbers::pi * 750 / 48000));
+        memcpy(wav.data() + 44 + i * 2, &x, 2);
+    }
+    Audio system, process, other;
+    auto silentPath = std::filesystem::canonical(silentProgram).make_preferred().wstring();
+    require(
+        std::ranges::any_of(runningPrograms(),
+                            [&](const Str &item) { return _wcsicmp(silentPath.c_str(), item.c_str()) == 0; }),
+        "silent program exists");
+    system.configure(true, {});
+    process.configure(true, current);
+    other.configure(true, silentPath);
+    Sleep(950);
+    require(PlaySoundW(reinterpret_cast<const wchar_t *>(wav.data()), nullptr,
+                       SND_ASYNC | SND_MEMORY | SND_NODEFAULT) != FALSE,
+            "reference playback");
+    auto peak = [](Audio &audio) {
+        Bins bins;
+        unsigned rate;
+        audio.snapshot(bins, rate);
+        size_t band = size_t(std::round(750. * fftSize / rate));
+        return *std::max_element(bins.begin() + band - 1, bins.begin() + band + 2);
+    };
+    float procPeak = 0, sysPeak = 0, otherPeak = 0;
+    for (int i = 0; i < 60; ++i) {
+        Sleep(16);
+        procPeak = std::max(procPeak, peak(process));
+        sysPeak = std::max(sysPeak, peak(system));
+        otherPeak = std::max(otherPeak, peak(other));
+    }
+    PlaySoundW(nullptr, nullptr, 0);
+    std::cout << "750 Hz peak (device, process, silent program): " << sysPeak << ", " << procPeak << ", "
+              << otherPeak << "\n";
+    require(procPeak > 0.00002f && sysPeak > 0.000001f && otherPeak < procPeak * .1f,
+            "live audio capture or process isolation");
+}
+static void interactionChecks(const std::filesystem::path &file) {
+    app.instance = GetModuleHandleW(nullptr);
+    app.file = file;
+    app.reset();
+    WNDCLASSW wc{};
+    wc.lpszClassName = L"MusePiano.InputCheck";
+    wc.lpfnWndProc = overlayProc;
+    wc.hInstance = app.instance;
+    require(RegisterClassW(&wc) != 0, "input window class");
+    wc.lpszClassName = L"MusePiano.Layout";
+    wc.lpfnWndProc = barProc;
+    RegisterClassW(&wc);
+    app.overlay = CreateWindowExW(WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT,
+                                  L"MusePiano.InputCheck", L"", WS_POPUP, 0, 0, 480, 260, nullptr, nullptr,
+                                  app.instance, nullptr);
+    require(app.overlay != nullptr, "input overlay");
+    app.place();
+    ShowWindow(app.overlay, SW_SHOWNOACTIVATE);
+    auto packet = [](unsigned scan, bool down) {
+        RAWINPUT input{};
+        input.header.dwType = RIM_TYPEKEYBOARD;
+        input.data.keyboard.MakeCode = WORD(scan & 255);
+        input.data.keyboard.Flags = WORD((scan & 256 ? RI_KEY_E0 : 0) | (down ? 0 : RI_KEY_BREAK));
+        keyboardPacket(input, offsetof(RAWINPUT, data) + sizeof(RAWKEYBOARD));
+    };
+    packet(0x33, true);
+    packet(0x20, true);
+    packet(0x20, true);
+    packet(0x21, true);
+    packet(0x20, false);
+    require(RenderProbe::notes(app.renderer) == 2 && RenderProbe::held(app.renderer, 0x21) &&
+                !RenderProbe::held(app.renderer, 0x20),
+            "raw repeat and independent releases");
+    RECT start;
+    GetWindowRect(app.overlay, &start);
+    auto drag = [&](int hit, int dx, int dy) {
+        packet(0x138, true);
+        require(app.editing && !(GetWindowLongPtrW(app.overlay, GWL_EXSTYLE) & WS_EX_TRANSPARENT),
+                "hold edit key");
+        RECT before;
+        GetWindowRect(app.overlay, &before);
+        POINT pt{hit == HTBOTTOMRIGHT ? before.right - 2 : before.left + 40,
+                 hit == HTBOTTOMRIGHT ? before.bottom - 2 : before.top + 40};
+        require(SendMessageW(app.overlay, WM_NCHITTEST, 0, MAKELPARAM(pt.x, pt.y)) == hit, "border hit test");
+        SendMessageW(app.overlay, WM_NCLBUTTONDOWN, hit, MAKELPARAM(pt.x, pt.y));
+        pt.x += dx;
+        pt.y += dy;
+        ScreenToClient(app.overlay, &pt);
+        SendMessageW(app.overlay, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(pt.x, pt.y));
+        packet(0x138, false);
+        require(!app.editing && !GetCapture() && IsWindow(app.bar),
+                "edit release restores pass-through and toolbar");
+    };
+    drag(HTCAPTION, 23, 18);
+    RECT moved;
+    GetWindowRect(app.overlay, &moved);
+    require(moved.left == start.left + 23 && moved.top == start.top + 18, "mouse move");
+    SendMessageW(app.bar, WM_COMMAND, QuickUndo, 0);
+    GetWindowRect(app.overlay, &moved);
+    require(EqualRect(&start, &moved) && !std::filesystem::exists(file), "layout undo");
+    drag(HTBOTTOMRIGHT, 56, 32);
+    GetWindowRect(app.overlay, &moved);
+    require(moved.right == start.right + 56 && moved.bottom == start.bottom + 32, "corner resize");
+    SendMessageW(app.bar, WM_COMMAND, QuickSave, 0);
+    Store saved;
+    Str err;
+    require(readStore(saved, file, err) && saved.active == 2 && saved.profiles[2].values[Width] > 480,
+            "save layout as custom preset");
+    DestroyWindow(app.overlay);
+    app.overlay = nullptr;
+    std::filesystem::remove(file);
+    std::cout << "keyboard packet, concurrent lanes, repeat, edit hold, edge hit test, drag, resize and "
+                 "layout save/undo: OK\n";
+}
+int wmain(int argc, wchar_t **argv) {
+    if (argc != 2)
+        return 2;
+    auto name = L"MusePiano.Test." + std::to_wstring(GetCurrentProcessId());
+    auto desktop = CreateDesktopW(name.c_str(), nullptr, nullptr, 0, GENERIC_ALL, nullptr);
+    if (!desktop || !SetThreadDesktop(desktop)) {
+        std::cerr << "private desktop unavailable " << GetLastError() << "\n";
+        return 1;
+    }
+    auto dir = std::filesystem::temp_directory_path() / name;
+    auto file = dir / L"profiles.cfg";
+    PROCESS_INFORMATION process{};
+    HWND overlay = nullptr;
+    int result = 0;
+    try {
+        renderChecks();
+        interactionChecks(dir / L"layout.cfg");
+        STARTUPINFOW si{sizeof(si)};
+        si.lpDesktop = name.data();
+        Str cmd = L"\"" + Str(argv[1]) + L"\" --config \"" + file.wstring() + L"\"";
+        require(CreateProcessW(argv[1], cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si,
+                               &process) != FALSE,
+                "create application");
+        overlay = waitWindow(L"MusePiano.Overlay", process.dwProcessId);
+        require(overlay != nullptr, "startup window");
+        Sleep(800);
+        PROCESS_MEMORY_COUNTERS_EX mem{};
+        GetProcessMemoryInfo(process.hProcess, reinterpret_cast<PROCESS_MEMORY_COUNTERS *>(&mem),
+                             sizeof(mem));
+        auto cpu = ticks(process.hProcess);
+        Sleep(2000);
+        std::cout << "idle over 2 s: " << (ticks(process.hProcess) - cpu) / 10000. << " ms CPU, "
+                  << mem.WorkingSetSize / 1048576. << " MiB working set, " << mem.PrivateUsage / 1048576.
+                  << " MiB private commit\n";
+        require(!std::filesystem::exists(file), "startup wrote config");
+        if (GetEnvironmentVariableW(L"MUSEPIANO_AUDIO_CHECK", nullptr, 0))
+            audioChecks(argv[1]);
+        SendMessageW(overlay, TrayEvent, 1, WM_LBUTTONUP);
+        require(!IsWindowVisible(overlay), "tray hide");
+        SendMessageW(overlay, TrayEvent, 1, WM_LBUTTONUP);
+        require(IsWindowVisible(overlay), "tray show");
+        SendMessageW(overlay, WM_COMMAND, OpenSettings, 0);
+        HWND settings = waitWindow(L"MusePiano.Settings", process.dwProcessId);
+        require(settings != nullptr, "settings window");
+        RECT initial{}, preview{}, restored{};
+        GetWindowRect(overlay, &initial);
+        // 布局页的前四项依次为坐标和尺寸。
+        selectList(settings, Fields, 2);
+        setText(settings, Value, L"604");
+        GetWindowRect(overlay, &preview);
+        require(preview.right - preview.left > initial.right - initial.left, "live size preview");
+        SendMessageW(settings, WM_CLOSE, 0, 0);
+        GetWindowRect(overlay, &restored);
+        require(EqualRect(&initial, &restored) && !std::filesystem::exists(file), "cancel rollback");
+        SendMessageW(overlay, WM_COMMAND, OpenSettings, 0);
+        settings = waitWindow(L"MusePiano.Settings", process.dwProcessId);
+        setText(settings, Name, L"测试方案");
+        selectList(settings, Fields, 2);
+        setText(settings, Value, L"604");
+        HWND save = FindWindowExW(settings, nullptr, L"Button", L"保存");
+        require(save != nullptr, "save control");
+        press(settings, GetDlgCtrlID(save));
+        Store loaded;
+        Str err;
+        require(readStore(loaded, file, err) && loaded.active == 2 &&
+                    loaded.profiles[2].name == L"测试方案" && loaded.profiles[2].values[Width] == 604,
+                "saved profile");
+        setText(settings, Value, L"740");
+        SendMessageW(settings, WM_CLOSE, 0, 0);
+        GetWindowRect(overlay, &restored);
+        require(EqualRect(&preview, &restored), "rollback to latest save");
+        SendMessageW(overlay, WM_COMMAND, ProfileMenu + 1, 0);
+        require(readStore(loaded, file, err) && loaded.active == 1, "tray preset persistence");
+        SendMessageW(overlay, WM_COMMAND, Exit, 0);
+        require(WaitForSingleObject(process.hProcess, 4000) == WAIT_OBJECT_0, "clean exit");
+        std::cout
+            << "isolated desktop: overlay, visual states, preview, rollback, save and tray actions OK\n";
+    } catch (const std::exception &e) {
+        std::cerr << "FAIL: " << e.what() << "\n";
+        result = 1;
+    }
+    if (process.hProcess) {
+        if (WaitForSingleObject(process.hProcess, 0) == WAIT_TIMEOUT) {
+            if (overlay)
+                PostMessageW(overlay, WM_CLOSE, 0, 0);
+            if (WaitForSingleObject(process.hProcess, 1000) == WAIT_TIMEOUT)
+                TerminateProcess(process.hProcess, 1);
+        }
+        CloseHandle(process.hProcess);
+        CloseHandle(process.hThread);
+    }
+    std::error_code ec;
+    std::filesystem::remove(file, ec);
+    std::filesystem::remove(dir, ec);
+    return result;
+}
