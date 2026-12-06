@@ -998,6 +998,8 @@ bool App::openSettings(Str &error) {
         winui::attach(ui.island, settings, ui.root);
         refreshSettings();
 
+        constexpr auto backdrop = DWMSBT_MAINWINDOW;
+        DwmSetWindowAttribute(settings, DWMWA_SYSTEMBACKDROP_TYPE, &backdrop, sizeof(backdrop));
         auto titleTheme = [](const xaml::FrameworkElement &sender, const auto &) {
             if (!app.settings || sender != ui.root)
                 return;
@@ -1013,6 +1015,17 @@ bool App::openSettings(Str &error) {
         ShowWindow(settings, SW_SHOW);
         SetForegroundWindow(settings);
         ui.root.UpdateLayout();
+        // 等岛的消息循环开始分派后再启用云母，并在失败时保留主题底色。
+        ui.root.DispatcherQueue().TryEnqueue([root = winrt::make_weak(ui.root)] {
+            auto current = root.get();
+            if (!current || current != ui.root)
+                return;
+            try {
+                ui.island.SystemBackdrop(xaml::Media::MicaBackdrop());
+                current.Background(xaml::Media::SolidColorBrush(winrt::Windows::UI::Color{}));
+            } catch (const winrt::hresult_error &) {
+            }
+        });
         control<ux::NavigationView>(Pages).MenuItems().GetAt(ui.page)
             .as<ux::NavigationViewItem>().Focus(xaml::FocusState::Programmatic);
         return true;
