@@ -26,7 +26,7 @@ include("${winui_dir}/packages.cmake")
 add_library(piano STATIC src/model.cpp src/audio.cpp src/render.cpp)
 target_include_directories(piano PUBLIC src)
 target_link_libraries(piano PUBLIC d2d1 dwrite windowscodecs ole32 uuid mmdevapi avrt user32 gdi32 shell32)
-add_library(piano_app STATIC src/app.cpp src/settings.cpp)
+add_library(piano_app STATIC src/app.cpp src/settings.cpp src/shell_ui.cpp)
 target_include_directories(piano_app SYSTEM PRIVATE
   "${winui_dir}/projection" "${WINUI_EXPERIENCES}/include")
 target_compile_options(piano_app PRIVATE $<$<COMPILE_LANGUAGE:CXX>:/bigobj>)

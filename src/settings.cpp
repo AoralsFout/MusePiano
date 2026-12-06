@@ -1,5 +1,6 @@
 #include "app.hpp"
 #include "control_ids.hpp"
+#include "winui_host.hpp"
 #include <Microsoft.UI.Dispatching.Interop.h>
 #include <winrt/Microsoft.UI.Interop.h>
 #include <dwmapi.h>
@@ -33,6 +34,8 @@ using winrt::hstring;
 using winrt::unbox_value;
 using winrt::Microsoft::UI::Dispatching::DispatcherQueueController;
 using xaml::Automation::AutomationProperties;
+using winui::brush;
+using winui::style;
 
 enum class Event { Action, Selection, Text, LostFocus, DropDown };
 constexpr wchar_t settingsClass[] = L"MusePiano.Settings";
@@ -425,12 +428,6 @@ ux::StackPanel stack(double spacing, bool horizontal = false) {
 void children(const ux::Panel &panel, std::initializer_list<xaml::UIElement> items) {
     for (const auto &item : items)
         panel.Children().Append(item);
-}
-xaml::Style style(const wchar_t *key) {
-    return runtime.application.Resources().Lookup(box_value(hstring{key})).as<xaml::Style>();
-}
-xaml::Media::Brush brush(const wchar_t *key) {
-    return runtime.application.Resources().Lookup(box_value(hstring{key})).as<xaml::Media::Brush>();
 }
 ux::Border card(const xaml::UIElement &child) {
     ux::Border border;
@@ -843,8 +840,14 @@ void App::updateGeometryFields() {
     }
     status();
 }
-namespace {
-void startXaml(const wchar_t *&stage) {
+namespace winui {
+xaml::Style style(const wchar_t *key) {
+    return runtime.application.Resources().Lookup(box_value(hstring{key})).as<xaml::Style>();
+}
+xaml::Media::Brush brush(const wchar_t *key) {
+    return runtime.application.Resources().Lookup(box_value(hstring{key})).as<xaml::Media::Brush>();
+}
+void start(const wchar_t *&stage) {
     if (runtime.manager && runtime.application.Resources())
         return;
     winrt::check_hresult(WindowsAppRuntime_EnsureIsLoaded());
@@ -862,13 +865,23 @@ void startXaml(const wchar_t *&stage) {
     resources.MergedDictionaries().Append(ux::XamlControlsResources());
     runtime.application.Resources(resources);
 }
-void resizeIsland(HWND host) {
-    if (!ui.island)
+void resize(const xaml::Hosting::DesktopWindowXamlSource &island, HWND host) {
+    if (!island)
         return;
     RECT bounds{};
     GetClientRect(host, &bounds);
-    ui.island.SiteBridge().MoveAndResize({0, 0, bounds.right, bounds.bottom});
+    island.SiteBridge().MoveAndResize({0, 0, bounds.right, bounds.bottom});
 }
+void attach(xaml::Hosting::DesktopWindowXamlSource &island, HWND host, const xaml::UIElement &content) {
+    island = xaml::Hosting::DesktopWindowXamlSource();
+    island.Initialize(winrt::Microsoft::UI::GetWindowIdFromWindow(host));
+    island.Content(content);
+    resize(island, host);
+    island.SiteBridge().Show();
+}
+}
+
+namespace {
 void releaseSettingsView() {
     if (ui.dialog) {
         ui.dialog.Hide();
@@ -887,7 +900,7 @@ LRESULT CALLBACK settingsProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     switch (m) {
     case WM_SIZE:
         if (w != SIZE_MINIMIZED)
-            resizeIsland(h);
+            winui::resize(ui.island, h);
         return 0;
     case WM_SETFOCUS:
         if (ui.island) {
@@ -930,10 +943,10 @@ void focusSettings(SettingsFocus target) {
     } else
         control<ux::Button>(Trial).Focus(xaml::FocusState::Programmatic);
 }
-bool translateSettingsMessage(MSG &message) {
+bool translateWinuiMessage(MSG &message) {
     return runtime.queue && ContentPreTranslateMessage(&message);
 }
-void shutdownSettings() {
+void shutdownWinui() {
     releaseSettingsView();
     if (runtime.manager) {
         runtime.manager.Close();
@@ -953,7 +966,7 @@ bool App::openSettings(Str &error) {
     }
     const wchar_t *stage = L"初始化 WinUI";
     try {
-        startXaml(stage);
+        winui::start(stage);
         stage = L"创建设置窗口";
         WNDCLASSW wc{};
         wc.lpfnWndProc = settingsProc;
@@ -982,11 +995,7 @@ bool App::openSettings(Str &error) {
         stage = L"创建设置界面";
         createControls();
         stage = L"加载设置界面";
-        ui.island = xaml::Hosting::DesktopWindowXamlSource();
-        ui.island.Initialize(winrt::Microsoft::UI::GetWindowIdFromWindow(settings));
-        ui.island.Content(ui.root);
-        resizeIsland(settings);
-        ui.island.SiteBridge().Show();
+        winui::attach(ui.island, settings, ui.root);
         refreshSettings();
 
         auto titleTheme = [](const xaml::FrameworkElement &sender, const auto &) {

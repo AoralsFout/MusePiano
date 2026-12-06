@@ -43,6 +43,13 @@ static void require(bool ok, const char *label) {
     if (!ok)
         throw std::runtime_error(label);
 }
+static std::string utf8(std::wstring_view value) {
+    int size = WideCharToMultiByte(CP_UTF8, 0, value.data(), int(value.size()), nullptr, 0, nullptr, nullptr);
+    std::string text(size, '\0');
+    if (size)
+        WideCharToMultiByte(CP_UTF8, 0, value.data(), int(value.size()), text.data(), size, nullptr, nullptr);
+    return text;
+}
 static HWND waitWindow(const wchar_t *cls, DWORD pid) {
     for (int i = 0; i < 250; ++i) {
         HWND found{};
@@ -62,8 +69,13 @@ class SettingsAutomation {
     template <typename Pattern>
     ComPtr<Pattern> pattern(IUIAutomationElement *element, PATTERNID id) const {
         ComPtr<Pattern> result;
-        require(SUCCEEDED(element->GetCurrentPatternAs(id, IID_PPV_ARGS(&result))) && result,
-                "WinUI accessibility pattern");
+        if (FAILED(element->GetCurrentPatternAs(id, IID_PPV_ARGS(&result))) || !result) {
+            BSTR elementId{};
+            element->get_CurrentAutomationId(&elementId);
+            auto label = elementId ? utf8({elementId, SysStringLen(elementId)}) : std::string{};
+            SysFreeString(elementId);
+            throw std::runtime_error("missing accessibility pattern " + std::to_string(id) + " on " + label);
+        }
         return result;
     }
     ComPtr<IUIAutomationElement> find(IUIAutomationElement *parent, PROPERTYID property, const Str &text,
@@ -99,7 +111,7 @@ class SettingsAutomation {
             }
             Sleep(25);
         }
-        throw std::runtime_error("WinUI automation element missing");
+        throw std::runtime_error("WinUI automation element missing: " + utf8(text));
     }
 
 public:
@@ -156,6 +168,16 @@ public:
         auto element = control(window, id);
         require(SUCCEEDED(pattern<IUIAutomationTogglePattern>(element.Get(), UIA_TogglePatternId)->Toggle()),
                 "toggle WinUI switch");
+    }
+    void trayProfile(HWND window, unsigned profile) const {
+        ComPtr<IUIAutomationElement> root;
+        require(SUCCEEDED(automation->ElementFromHandle(window, &root)) && root, "tray accessibility root");
+        auto submenu = find(root.Get(), UIA_AutomationIdPropertyId, L"tray-profiles");
+        require(SUCCEEDED(pattern<IUIAutomationExpandCollapsePattern>(submenu.Get(), UIA_ExpandCollapsePatternId)
+                              ->Expand()), "expand tray profiles");
+        auto item = control(window, ProfileMenu + profile);
+        require(SUCCEEDED(pattern<IUIAutomationTogglePattern>(item.Get(), UIA_TogglePatternId)->Toggle()),
+                "choose the tray profile");
     }
     void disconnect() { automation.Reset(); }
 };
@@ -378,9 +400,6 @@ static void interactionChecks(const std::filesystem::path &file) {
     wc.lpfnWndProc = overlayProc;
     wc.hInstance = app.instance;
     require(RegisterClassW(&wc) != 0, "input window class");
-    wc.lpszClassName = L"MusePiano.Layout";
-    wc.lpfnWndProc = barProc;
-    RegisterClassW(&wc);
     app.overlay = CreateWindowExW(WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT,
                                   L"MusePiano.InputCheck", L"", WS_POPUP, 0, 0, 480, 260, nullptr, nullptr,
                                   app.instance, nullptr);
@@ -397,20 +416,15 @@ static void interactionChecks(const std::filesystem::path &file) {
     require(SUCCEEDED(RoInitialize(RO_INIT_SINGLETHREADED)), "settings apartment");
     Str openError;
     if (!app.openSettings(openError)) {
-        const auto size = WideCharToMultiByte(CP_UTF8, 0, openError.data(), int(openError.size()), nullptr, 0,
-                                              nullptr, nullptr);
-        std::string details(size, '\0');
-        WideCharToMultiByte(CP_UTF8, 0, openError.data(), int(openError.size()), details.data(), size,
-                            nullptr, nullptr);
-        std::cerr << details << "\n";
-        shutdownSettings();
+        std::cerr << utf8(openError) << "\n";
+        shutdownWinui();
         RoUninitialize();
         throw std::runtime_error("open WinUI settings");
     }
     auto pump = [] {
         MSG message{};
         while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
-            if (translateSettingsMessage(message))
+            if (translateWinuiMessage(message))
                 continue;
             TranslateMessage(&message);
             DispatchMessageW(&message);
@@ -441,8 +455,6 @@ static void interactionChecks(const std::filesystem::path &file) {
     packet(0x20, true);
     require(RenderProbe::held(app.renderer, 0x20), "fresh press after recording previews normally");
     app.closeSettings();
-    shutdownSettings();
-    RoUninitialize();
     packet(0x33, true);
     packet(0x20, true);
     packet(0x20, true);
@@ -470,18 +482,21 @@ static void interactionChecks(const std::filesystem::path &file) {
         packet(0x138, false);
         require(!app.editing && !GetCapture() && IsWindow(app.bar),
                 "edit release restores pass-through and toolbar");
+        require(IsWindowVisible(app.bar) && (GetWindowLongPtrW(app.bar, GWL_EXSTYLE) & WS_EX_NOACTIVATE) &&
+                    SendMessageW(app.bar, WM_MOUSEACTIVATE, 0, 0) == MA_NOACTIVATE,
+                "WinUI toolbar stays visible without activating");
     };
     drag(HTCAPTION, 23, 18);
     RECT moved;
     GetWindowRect(app.overlay, &moved);
     require(moved.left == start.left + 23 && moved.top == start.top + 18, "mouse move");
-    SendMessageW(app.bar, WM_COMMAND, QuickUndo, 0);
+    SendMessageW(app.overlay, WM_COMMAND, QuickUndo, 0);
     GetWindowRect(app.overlay, &moved);
     require(EqualRect(&start, &moved) && !std::filesystem::exists(file), "layout undo");
     drag(HTBOTTOMRIGHT, 56, 32);
     GetWindowRect(app.overlay, &moved);
     require(moved.right == start.right + 56 && moved.bottom == start.bottom + 32, "corner resize");
-    SendMessageW(app.bar, WM_COMMAND, QuickSave, 0);
+    SendMessageW(app.overlay, WM_COMMAND, QuickSave, 0);
     Store saved;
     Str err;
     require(readStore(saved, file, err) && saved.active == builtinCount &&
@@ -489,6 +504,8 @@ static void interactionChecks(const std::filesystem::path &file) {
             "save layout as custom preset");
     DestroyWindow(app.overlay);
     app.overlay = nullptr;
+    shutdownWinui();
+    RoUninitialize();
     std::filesystem::remove(file);
     std::cout << "keyboard packet, concurrent lanes, repeat, edit hold, edge hit test, drag, resize and "
                  "layout save/undo: OK\n";
@@ -551,7 +568,17 @@ int wmain(int argc, wchar_t **argv) {
         require(!IsWindowVisible(overlay), "tray hide");
         SendMessageW(overlay, TrayEvent, 1, WM_LBUTTONUP);
         require(IsWindowVisible(overlay), "tray show");
-        SendMessageW(overlay, WM_COMMAND, OpenSettings, 0);
+        auto openTray = [&] {
+            SendMessageW(overlay, TrayEvent, 1, WM_RBUTTONUP);
+            auto menu = waitWindow(L"MusePiano.TrayMenu", process.dwProcessId);
+            require(menu != nullptr, "WinUI tray menu host");
+            return menu;
+        };
+        automation.press(openTray(), ShowHide);
+        require(waitUntil([&] { return !IsWindowVisible(overlay); }), "WinUI tray menu hides overlay");
+        automation.press(openTray(), ShowHide);
+        require(waitUntil([&] { return IsWindowVisible(overlay); }), "WinUI tray menu shows overlay");
+        automation.press(openTray(), OpenSettings);
         HWND settings = waitWindow(L"MusePiano.Settings", process.dwProcessId);
         require(settings != nullptr, "settings window");
         RECT initial{}, preview{}, restored{};
@@ -570,6 +597,11 @@ int wmain(int argc, wchar_t **argv) {
         automation.setText(settings, Name, L"测试方案");
         automation.field(settings, Width);
         automation.setText(settings, Value, L"604");
+        require(waitUntil([&] {
+            RECT changed{};
+            GetWindowRect(overlay, &changed);
+            return EqualRect(&preview, &changed);
+        }), "WinUI preview reached the value to save");
         automation.press(settings, Save);
         Store loaded;
         Str err;
@@ -582,8 +614,9 @@ int wmain(int argc, wchar_t **argv) {
         SendMessageW(settings, WM_CLOSE, 0, 0);
         GetWindowRect(overlay, &restored);
         require(EqualRect(&preview, &restored), "rollback to latest save");
-        SendMessageW(overlay, WM_COMMAND, ProfileMenu + 1, 0);
-        require(readStore(loaded, file, err) && loaded.active == 1, "tray preset persistence");
+        automation.trayProfile(openTray(), 1);
+        require(waitUntil([&] { return readStore(loaded, file, err) && loaded.active == 1; }),
+                "WinUI tray preset persistence");
         SendMessageW(overlay, WM_COMMAND, ProfileMenu + static_cast<unsigned>(Preset::Rainbow), 0);
         SendMessageW(overlay, WM_COMMAND, OpenSettings, 0);
         settings = waitWindow(L"MusePiano.Settings", process.dwProcessId);
@@ -599,11 +632,11 @@ int wmain(int argc, wchar_t **argv) {
                     loaded.profiles[loaded.active].values[HeadLight] == 0 &&
                     loaded.profiles[loaded.active].values[NoteHalo] == 1,
                 "independent lights and saved wave direction");
+        SendMessageW(settings, WM_CLOSE, 0, 0);
+        automation.press(openTray(), Exit);
         automation.disconnect();
         CoUninitialize();
         automationApartment = false;
-        SendMessageW(settings, WM_CLOSE, 0, 0);
-        SendMessageW(overlay, WM_COMMAND, Exit, 0);
         require(WaitForSingleObject(process.hProcess, 8000) == WAIT_OBJECT_0, "clean exit");
         DWORD exitCode = 0;
         require(GetExitCodeProcess(process.hProcess, &exitCode) && exitCode == 0, "successful exit status");

@@ -165,29 +165,6 @@ void App::visibility() {
     ShowWindow(overlay, visible ? SW_SHOWNOACTIVATE : SW_HIDE);
     apply(visible);
 }
-void App::clearBar() {
-    if (bar)
-        DestroyWindow(bar);
-    bar = nullptr;
-    moved = false;
-}
-void App::quickBar() {
-    if (settings || !visible)
-        return;
-    if (!bar)
-        bar = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, L"MusePiano.Layout", L"布局",
-                              WS_POPUP | WS_BORDER, 0, 0, 0, 0, nullptr, nullptr, instance, nullptr);
-    RECT r;
-    GetWindowRect(overlay, &r);
-    MONITORINFO mi{sizeof(mi)};
-    GetMonitorInfoW(MonitorFromWindow(overlay, MONITOR_DEFAULTTONEAREST), &mi);
-    int w = MulDiv(188, GetDpiForWindow(overlay), 96), h = MulDiv(40, GetDpiForWindow(overlay), 96);
-    int x = std::clamp(int(r.right - w), int(mi.rcWork.left),
-                       std::max(int(mi.rcWork.left), int(mi.rcWork.right - w)));
-    int y = r.bottom + h <= mi.rcWork.bottom ? r.bottom : r.top - h;
-    SetWindowPos(bar, HWND_TOPMOST, x, std::max(y, int(mi.rcWork.top)), w, h,
-                 SWP_SHOWWINDOW | SWP_NOACTIVATE);
-}
 void App::editMode(bool on) {
     if (on == editing)
         return;
@@ -199,25 +176,6 @@ void App::editMode(bool on) {
     draw();
     if (!on && moved)
         quickBar();
-}
-void App::popup() {
-    HMENU menu = CreatePopupMenu(), profiles = CreatePopupMenu();
-    AppendMenuW(menu, MF_STRING, ShowHide, visible ? L"隐藏覆盖层" : L"显示覆盖层");
-    AppendMenuW(menu, MF_STRING, OpenSettings, L"设置…");
-    for (size_t i = 0; i < saved.profiles.size(); ++i)
-        AppendMenuW(profiles, MF_STRING | (selected == i ? MF_CHECKED : 0), ProfileMenu + i,
-                    saved.profiles[i].name.c_str());
-    AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(profiles), L"切换方案");
-    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, Exit, L"退出程序");
-    POINT pt;
-    GetCursorPos(&pt);
-    SetForegroundWindow(overlay);
-    int id = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, overlay, nullptr);
-    DestroyMenu(menu);
-    if (id)
-        PostMessageW(overlay, WM_COMMAND, id, 0);
-    PostMessageW(overlay, WM_NULL, 0, 0);
 }
 void keyboardPacket(const RAWINPUT &data, UINT bytes, HWND foreground) {
     if (bytes == UINT(-1) || bytes < offsetof(RAWINPUT, data) + sizeof(RAWKEYBOARD) ||
@@ -391,8 +349,11 @@ LRESULT CALLBACK overlayProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         }
         return 0;
     case WM_DISPLAYCHANGE:
-        if (app.overlay)
+        if (app.overlay) {
             app.apply(true);
+            if (app.bar)
+                app.quickBar();
+        }
         return 0;
     case WM_POWERBROADCAST:
         app.renderer.clear();
@@ -408,12 +369,14 @@ LRESULT CALLBACK overlayProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     }
     case TrayEvent:
-        if (l == WM_LBUTTONUP)
+        if (l == WM_LBUTTONUP) {
+            app.dismissTrayMenu();
             app.visibility();
-        else if (l == WM_RBUTTONUP || l == WM_CONTEXTMENU)
-            app.popup();
+        } else if (l == WM_RBUTTONUP || l == WM_CONTEXTMENU)
+            app.popup(l == WM_CONTEXTMENU);
         return 0;
     case WM_COMMAND: {
+        app.dismissTrayMenu();
         int id = LOWORD(w);
         if (id >= ProfileMenu)
             app.select(id - ProfileMenu, true);
@@ -423,45 +386,25 @@ LRESULT CALLBACK overlayProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             Str error;
             if (!app.openSettings(error))
                 app.notify(error);
-        }
-        else if (id == Exit)
+        } else if (id == QuickSave) {
+            app.save();
+        } else if (id == QuickUndo) {
+            app.reset();
+            app.clearBar();
+            app.apply(true, true);
+        } else if (id == Exit)
             SendMessageW(h, WM_CLOSE, 0, 0);
         return 0;
     }
     case WM_CLOSE:
+        app.dismissTrayMenu();
+        app.clearBar();
         app.closeSettings();
         DestroyWindow(h);
         return 0;
     case WM_DESTROY:
         Shell_NotifyIconW(NIM_DELETE, &app.tray);
         PostQuitMessage(0);
-        return 0;
-    }
-    return DefWindowProcW(h, m, w, l);
-}
-LRESULT CALLBACK barProc(HWND h, UINT m, WPARAM w, LPARAM l) {
-    if (m == WM_CREATE) {
-        for (int i = 0; i < 2; ++i) {
-            HWND b = CreateWindowW(L"BUTTON", i ? L"撤销" : L"保存布局", WS_CHILD | WS_VISIBLE, 0, 0, 0, 0, h,
-                                   reinterpret_cast<HMENU>(INT_PTR(QuickSave + i)), app.instance, nullptr);
-            SendMessageW(b, WM_SETFONT, WPARAM(app.font), 0);
-        }
-        return 0;
-    }
-    if (m == WM_SIZE) {
-        int mid = LOWORD(l) * 3 / 5;
-        MoveWindow(GetDlgItem(h, QuickSave), 2, 2, mid - 3, HIWORD(l) - 4, TRUE);
-        MoveWindow(GetDlgItem(h, QuickUndo), mid, 2, LOWORD(l) - mid - 2, HIWORD(l) - 4, TRUE);
-        return 0;
-    }
-    if (m == WM_COMMAND) {
-        if (LOWORD(w) == QuickSave)
-            app.save();
-        else {
-            app.reset();
-            app.clearBar();
-            app.apply(true, true);
-        }
         return 0;
     }
     return DefWindowProcW(h, m, w, l);
@@ -503,10 +446,6 @@ int run(HINSTANCE instance) {
     readStore(app.saved, app.file, error);
     app.reset();
     registerClass(OverlayClass, overlayProc, nullptr);
-    registerClass(L"MusePiano.Layout", barProc, GetSysColorBrush(COLOR_BTNFACE));
-    NONCLIENTMETRICSW metrics{sizeof(metrics)};
-    SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(metrics), &metrics, 0);
-    app.font = CreateFontIndirectW(&metrics.lfMessageFont);
     app.overlay = CreateWindowExW(
         WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_TRANSPARENT, OverlayClass,
         L"MusePiano", WS_POPUP, 0, 0, 1, 1, nullptr, nullptr, instance, nullptr);
@@ -544,7 +483,7 @@ int run(HINSTANCE instance) {
                 app.running = false;
                 break;
             }
-            if (translateSettingsMessage(msg))
+            if (translateWinuiMessage(msg))
                 continue;
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
@@ -569,13 +508,14 @@ int run(HINSTANCE instance) {
         MsgWaitForMultipleObjectsEx(count, count ? &timer : nullptr, timeout, QS_ALLINPUT,
                                     MWMO_INPUTAVAILABLE);
     }
-    shutdownSettings();
+    app.dismissTrayMenu();
+    app.clearBar();
+    shutdownWinui();
     app.audio.configure(false, {});
     if (timer)
         CloseHandle(timer);
     if (singleton)
         CloseHandle(singleton);
-    DeleteObject(app.font);
     RoUninitialize();
     return 0;
 }

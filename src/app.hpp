@@ -8,7 +8,6 @@ enum MenuId { ShowHide = 4001, OpenSettings, Exit, QuickSave, QuickUndo, Profile
 struct App {
     HINSTANCE instance{};
     HWND overlay{}, settings{}, bar{};
-    HFONT font{};
     Store saved = defaults();
     Profile draft;
     unsigned selected = 0, editScan = 0x138;
@@ -37,7 +36,8 @@ struct App {
     void editMode(bool on);
     void quickBar();
     void clearBar();
-    void popup();
+    void popup(bool keyboard);
+    void dismissTrayMenu();
     void notify(const Str &msg);
 };
 extern App app;
@@ -46,8 +46,7 @@ void keyboardPacket(const RAWINPUT &packet, UINT bytes, HWND foreground);
 bool settingsTyping();
 enum class SettingsFocus { Name, Preview };
 void focusSettings(SettingsFocus target);
-bool translateSettingsMessage(MSG &message);
-void shutdownSettings();
+bool translateWinuiMessage(MSG &message);
+void shutdownWinui();
 LRESULT CALLBACK overlayProc(HWND, UINT, WPARAM, LPARAM);
-LRESULT CALLBACK barProc(HWND, UINT, WPARAM, LPARAM);
 }
